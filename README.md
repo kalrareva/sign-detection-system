@@ -1,19 +1,23 @@
-# SignScribe – real-time ASL alphabet reader
+# SignScribe – Continuous Real-Time ASL Alphabet Reader
 
-Webcam → MediaPipe hand detection → crop → ResNet18 → letters → text (with speech output).
+Continuous live webcam ASL alphabet reader powered by **Streamlit**, **streamlit-webrtc**, **MediaPipe HandLandmarker** (3D landmarks + motion tracking for `J` and `Z`), and **MobileNetV3-Small** (`best_asl_mobilenet.pth`).
 
 ```
-asl-app/
-├── app.py            Flask server (loads the model, /api/predict)
-├── hand_utils.py     hand detection + cropping (shared everywhere)
-├── collect_data.py   record your own webcam training images
-├── finetune.py       fine-tune the model on your own images
-├── templates/index.html, static/style.css, static/app.js   the web UI
-├── models/           put asl_resnet18.pth here
-└── requirements.txt
+sign-detection-system/
+├── app.py                   Streamlit + WebRTC continuous live webcam app
+├── hand_utils.py            MediaPipe HandCropper (IMAGE & VIDEO modes) + square cropping
+├── landmark_classifier.py   3D hand landmark classifier + MotionSignDetector (J & Z)
+├── best_asl_mobilenet.pth   Trained MobileNetV3-Small checkpoint (29 ASL classes)
+├── collect_data.py          Record custom webcam training images
+├── finetune.py              Fine-tune the CNN on custom webcam data
+├── test_image.py            CLI helper to test a single image
+├── SLS.ipynb                Colab training notebook
+├── models/                  MediaPipe hand_landmarker.task
+├── packages.txt             System libraries for Streamlit Cloud
+└── requirements.txt         Python dependencies
 ```
 
-## 1. Setup (Python 3.9 – 3.12)
+## 1. Setup (Python 3.10 – 3.12)
 
 ```bash
 python -m venv venv
@@ -22,44 +26,24 @@ venv\Scripts\activate          # Windows
 pip install -r requirements.txt
 ```
 
-Copy `asl_resnet18.pth` (from the Colab notebook) into `models/`.
-The first run also downloads a small MediaPipe hand model (`models/hand_landmarker.task`, ~8 MB), so you need internet once.
-
-## 2. Run the app
+## 2. Run the Continuous Live App
 
 ```bash
-python app.py --model models/asl_resnet18.pth
+streamlit run app.py
 ```
 
-Open http://localhost:5000, click **Start camera**, allow camera access, and hold a sign steady.
-The ring around the letter fills up; when it completes, the letter is added to the text box.
+Click **START** in the **Continuous Live Webcam** tab and allow camera access:
+- **Hybrid (Landmarks + CNN + Motion)** (default): Combines background-invariant 3D MediaPipe geometry with `best_asl_mobilenet.pth` and real-time motion tracking.
+- **Landmark + Motion (No CNN)**: 100% lighting- and background-invariant 3D geometry.
+- **CNN (MobileNet)**: Uses `best_asl_mobilenet.pth` directly with square-padded hand crops.
+- **Dynamic letters `J` & `Z`**: Trace a **J** in the air with your pinky (from `I`-pose) or a **Z** with your index finger (from `D`-pose).
+- **Hold-to-type**: Hold a steady sign until the progress bar completes to append the letter to the text box, then use **Space**, **Delete**, **Clear**, or **Speak**.
 
-Controls: Space / Delete / Clear / Copy / Speak buttons, min-confidence and hold-time sliders,
-skeleton overlay, beep, and a "flip frame" option (try it if the model seems to confuse left/right hands).
-The dataset's special classes work too: signing `space` adds a space, `del` removes a character.
+## 3. Fine-tuning (Optional)
 
-## 3. If it works worse on your webcam than in Colab (very common)
-
-The Kaggle dataset has near-identical backgrounds and lighting, so the model must be adapted to *your* conditions:
+If you want to adapt the MobileNet CNN further to your specific webcam and lighting:
 
 ```bash
-python collect_data.py                       # record 15-20 s per letter (TAB = start/stop)
-python finetune.py --kaggle-dir <path to asl_alphabet_train/asl_alphabet_train>
-python app.py --model models/asl_resnet18_ft.pth
+python collect_data.py
+python finetune.py --base-model best_asl_mobilenet.pth --custom-dir data/custom --out models/asl_mobilenet_ft.pth
 ```
-
-For an honest score, record a second session in a different spot/lighting and pass it as `--val-dir data/custom_val`
-(use `collect_data.py --out data/custom_val`).
-
-## Troubleshooting
-
-| Problem | Fix |
-|---|---|
-| "Could not load model" banner | Check the path given to `--model` |
-| Camera does not start | Use `http://localhost:5000` (not an IP address), allow camera permission, close other apps using the camera |
-| Slow / laggy | Close other apps; lower the video load by using a GPU build of PyTorch if you have one |
-| `mediapipe` install error | Use Python 3.9–3.12 (64-bit) and run `pip install --upgrade pip` first |
-| "Could not download the hand model" | The first run downloads `models/hand_landmarker.task` (~8 MB). Download it manually from the URL shown in the error and put it in `models/` |
-| Letters flicker | Raise min-confidence or hold time; improve lighting; record data with `collect_data.py` |
-| J and Z never work | They are motion signs; a single-frame model can only guess them |
-| Confuses M/N/S/T or A/E | Normal for image-only models; more of your own data per letter helps most |

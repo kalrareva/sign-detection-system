@@ -32,7 +32,7 @@ def main():
     args = ap.parse_args()
 
     out = Path(args.out)
-    cropper = HandCropper(margin=args.margin)
+    cropper = HandCropper(margin=args.margin, isolate_bg=False)
     cap = cv2.VideoCapture(args.camera)
     if not cap.isOpened():
         raise SystemExit("Could not open the camera.")

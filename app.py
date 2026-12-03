@@ -1,44 +1,51 @@
-"""Streamlit UI for the ASL sign detection system.
+"""Streamlit continuous real-time ASL sign detection app.
 
-Required project files:
-- hand_utils.py
-- landmark_classifier.py
-- best_asl_mobilenet.pth (for CNN mode)
+Uses `streamlit-webrtc` for continuous live webcam streaming, MediaPipe 3D
+hand landmarks + motion tracking ('J' and 'Z') + MobileNetV3-Small CNN fusion.
 
-Run locally with: streamlit run app.py
+Run locally:
+    streamlit run app.py
 """
 
+import html
+import threading
+import time
 from pathlib import Path
 
+import av
 import cv2
 import numpy as np
 import streamlit as st
+import streamlit.components.v1 as components
 import torch
 import torch.nn as nn
 from PIL import Image
+from streamlit_webrtc import RTCConfiguration, WebRtcMode, webrtc_streamer
 from torchvision import models, transforms
 
-from hand_utils import DEFAULT_MARGIN, HandCropper
-from landmark_classifier import classify_landmarks
-
+from hand_utils import DEFAULT_MARGIN, HandCropper, draw_hand_annotations
+from landmark_classifier import MotionSignDetector, classify_landmarks
 
 st.set_page_config(
-    page_title="ASL Sign Detection",
+    page_title="SignScribe · Continuous ASL Reader",
     page_icon="🤟",
     layout="wide",
 )
 
 MODEL_PATH_DEFAULT = "best_asl_mobilenet.pth"
+RTC_CONFIGURATION = RTCConfiguration(
+    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
+)
 
 
 @st.cache_resource
 def load_cnn_model(model_path: str):
-    """Load the user's trained MobileNet/ResNet checkpoint once."""
+    """Load the trained MobileNetV3 / ResNet18 checkpoint once."""
     checkpoint_path = Path(model_path)
     if not checkpoint_path.exists():
         raise FileNotFoundError(
             f"Model file not found: {model_path}. "
-            "Upload/commit best_asl_mobilenet.pth to the repository root."
+            "Place best_asl_mobilenet.pth in the repository root."
         )
 
     checkpoint = torch.load(
@@ -55,13 +62,9 @@ def load_cnn_model(model_path: str):
         "model_state_dict",
         checkpoint.get("state_dict"),
     )
-
     if state_dict is None:
-        raise ValueError(
-            "The checkpoint does not contain 'model_state_dict' or 'state_dict'."
-        )
+        raise ValueError("Checkpoint missing 'model_state_dict' or 'state_dict'.")
 
-    # Match the architecture used by the existing Flask app.
     if "classifier.3.weight" in state_dict or "mobilenet" in checkpoint_path.name.lower():
         model = models.mobilenet_v3_small(weights=None)
         in_features = model.classifier[3].in_features
@@ -83,191 +86,556 @@ def load_cnn_model(model_path: str):
             transforms.Normalize(mean, std),
         ]
     )
-
     return model, classes, preprocessing, device
 
 
 @st.cache_resource
-def load_hand_cropper(margin: float, isolate_background: bool):
-    """Create MediaPipe hand detector once per selected mode."""
+def load_image_cropper(margin: float, isolate_bg: bool):
+    """Cached IMAGE-mode MediaPipe hand detector for the single-image test tab."""
     return HandCropper(
         margin=margin,
-        isolate_bg=isolate_background,
+        min_confidence=0.30,
+        isolate_bg=isolate_bg,
+        video_mode=False,
     )
 
 
-def predict_from_frame(frame_bgr, mode, model_bundle, cropper):
-    """Detect one hand and return its prediction and crop."""
-    detection = cropper.detect(frame_bgr)
+def _predict_cnn_probs(crop_bgr, model_bundle, flip_cnn=False):
+    model, classes, preprocessing, device = model_bundle
+    if flip_cnn:
+        crop_bgr = cv2.flip(crop_bgr, 1)
+    crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    tensor = preprocessing(Image.fromarray(crop_rgb)).unsqueeze(0).to(device)
+    with torch.inference_mode():
+        probs = torch.softmax(model(tensor), dim=1)[0].cpu().numpy()
+    return {classes[i]: float(probs[i]) for i in range(len(classes))}
 
-    if detection is None:
-        return None
 
-    if mode == "Landmark rules":
-        predictions = classify_landmarks(
-            detection["landmarks"],
-            detection["world_landmarks"],
-        )
-        top_predictions = [
-            {"label": label, "confidence": confidence}
-            for label, confidence in predictions[:3]
-        ]
-    else:
-        model, classes, preprocessing, device = model_bundle
-        crop_rgb = cv2.cvtColor(detection["crop"], cv2.COLOR_BGR2RGB)
-        crop_image = Image.fromarray(crop_rgb)
-        tensor = preprocessing(crop_image).unsqueeze(0).to(device)
+def fuse_predictions(detection, mode, model_bundle, flip_cnn=False):
+    """Compute a sorted list of (label, prob) from landmarks, CNN, or both."""
+    lm_list = classify_landmarks(
+        detection["landmarks"],
+        detection["world_landmarks"],
+        frame_aspect=detection.get("frame_aspect", 1.0),
+    )
+    if mode == "Landmark + Motion" or model_bundle is None:
+        return lm_list
 
-        with torch.inference_mode():
-            probabilities = torch.softmax(model(tensor), dim=1)[0].cpu()
+    cnn_dict = _predict_cnn_probs(detection["crop"], model_bundle, flip_cnn=flip_cnn)
+    if mode == "CNN (MobileNet)":
+        return sorted(cnn_dict.items(), key=lambda x: -x[1])
 
-        top = probabilities.topk(min(3, len(classes)))
-        top_predictions = [
-            {
-                "label": classes[int(index)],
-                "confidence": float(probability),
+    # Hybrid mode: background-invariant 3D landmarks + MobileNet CNN tie-breaker.
+    # Static J/Z from single-frame CNN are suppressed so MotionSignDetector handles them.
+    lm_dict = dict(lm_list)
+    fused = {}
+    all_labels = set(lm_dict.keys()) | set(cnn_dict.keys())
+    for lbl in all_labels:
+        if lbl in ("J", "Z"):
+            continue
+        p_lm = lm_dict.get(lbl, 0.0)
+        p_cnn = cnn_dict.get(lbl, 0.0)
+        if lbl == "del":
+            fused[lbl] = 0.55 * p_cnn
+        else:
+            fused[lbl] = 0.68 * p_lm + 0.32 * p_cnn
+
+    total = sum(fused.values()) or 1.0
+    for lbl in fused:
+        fused[lbl] /= total
+    return sorted(fused.items(), key=lambda x: -x[1])
+
+
+class ASLVideoProcessor:
+    """Thread-safe continuous WebRTC frame processor with smoothing & hold-to-type."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cropper = None
+        self._cropper_cfg = None
+        self._motion = MotionSignDetector()
+        self._model_bundle = None
+
+        # Configurable settings updated from Streamlit UI
+        self.mode = "Hybrid (Landmarks + CNN + Motion)"
+        self.threshold = 0.65
+        self.hold_seconds = 0.70
+        self.margin = float(DEFAULT_MARGIN)
+        self.isolate_bg = False
+        self.mirror_preview = True
+        self.flip_cnn = False
+        self.show_skeleton = True
+        self.ema_alpha = 0.42
+
+        # Runtime tracking state
+        self._ema_probs = {}
+        self._hold_label = None
+        self._hold_start = 0.0
+        self._locked_label = None
+        self._gap_start = None
+        self._last_hand_ts = 0.0
+        self._fps_t0 = time.monotonic()
+        self._fps_frames = 0
+
+        # Public snapshot read by Streamlit UI
+        self.text = ""
+        self.last_committed = None
+        self.commit_count = 0
+        self.snapshot = {
+            "hand": False,
+            "label": "–",
+            "confidence": 0.0,
+            "top3": [],
+            "hold_progress": 0.0,
+            "hint": "Show your hand in the camera",
+            "fps": 0.0,
+        }
+
+    def configure(
+        self,
+        *,
+        mode,
+        model_bundle,
+        threshold,
+        hold_seconds,
+        margin,
+        isolate_bg,
+        mirror_preview,
+        flip_cnn,
+        show_skeleton,
+    ):
+        with self._lock:
+            self.mode = mode
+            self._model_bundle = model_bundle
+            self.threshold = float(threshold)
+            self.hold_seconds = float(hold_seconds)
+            self.margin = float(margin)
+            self.isolate_bg = bool(isolate_bg)
+            self.mirror_preview = bool(mirror_preview)
+            self.flip_cnn = bool(flip_cnn)
+            self.show_skeleton = bool(show_skeleton)
+
+    def edit_text(self, action: str, value: str = ""):
+        with self._lock:
+            if action == "space":
+                self.text += " "
+            elif action == "backspace":
+                self.text = self.text[:-1]
+            elif action == "clear":
+                self.text = ""
+            elif action == "set":
+                self.text = value
+
+    def get_ui_state(self):
+        with self._lock:
+            return dict(self.snapshot), self.text, self.commit_count, self.last_committed
+
+    def _ensure_cropper(self, margin: float, isolate_bg: bool):
+        cfg = (round(margin, 2), bool(isolate_bg))
+        if self._cropper is None or self._cropper_cfg != cfg:
+            if self._cropper is not None:
+                self._cropper.close()
+            self._cropper = HandCropper(
+                margin=margin,
+                min_confidence=0.35,
+                isolate_bg=isolate_bg,
+                video_mode=True,
+            )
+            self._cropper_cfg = cfg
+
+    def _commit(self, label: str):
+        if label == "space":
+            self.text += " "
+        elif label == "del":
+            self.text = self.text[:-1]
+        elif label != "nothing":
+            self.text += label
+        self.last_committed = label
+        self.commit_count += 1
+
+    def _mark_gap(self, now: float):
+        if self._gap_start is None:
+            self._gap_start = now
+        if now - self._gap_start > 0.40:
+            self._locked_label = None
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
+        now = time.monotonic()
+
+        with self._lock:
+            mirror = self.mirror_preview
+            flip_cnn = self.flip_cnn
+            mode = self.mode
+            model_bundle = self._model_bundle
+            threshold = self.threshold
+            hold_seconds = self.hold_seconds
+            show_skeleton = self.show_skeleton
+            margin = self.margin
+            isolate_bg = self.isolate_bg
+            alpha = self.ema_alpha
+
+            if mirror:
+                img = cv2.flip(img, 1)
+
+            self._ensure_cropper(margin, isolate_bg)
+            det = self._cropper.detect(img, timestamp_ms=int(now * 1000))
+
+            trail = []
+            if det is None:
+                if now - self._last_hand_ts > 0.35:
+                    self._ema_probs.clear()
+                    self._motion.reset()
+                self._hold_label = None
+                self._mark_gap(now)
+                label, conf, top3, progress = "–", 0.0, [], 0.0
+                hint = "No hand detected"
+                hand_found = False
+            else:
+                hand_found = True
+                self._last_hand_ts = now
+
+                # Check continuous motion signs ('J' and 'Z') in Hybrid / Landmark modes
+                motion_lbl, motion_conf, trail = (None, 0.0, [])
+                if mode != "CNN (MobileNet)":
+                    motion_lbl, motion_conf, trail = self._motion.update(
+                        now,
+                        det["landmarks"],
+                        det["world_landmarks"],
+                        frame_aspect=det.get("frame_aspect", 1.0),
+                    )
+
+                if motion_lbl is not None:
+                    label = motion_lbl
+                    conf = motion_conf
+                    top3 = [{"label": label, "confidence": conf}]
+                    self._commit(label)
+                    self._locked_label = label
+                    self._hold_label = None
+                    self._gap_start = None
+                    progress = 1.0
+                    hint = f"Motion sign '{label}' added!"
+                else:
+                    # Static classification + EMA smoothing
+                    raw_preds = fuse_predictions(
+                        det,
+                        mode,
+                        model_bundle,
+                        flip_cnn=(flip_cnn != mirror),
+                    )
+                    cur = dict(raw_preds)
+                    if not self._ema_probs:
+                        self._ema_probs = cur
+                    else:
+                        keys = set(self._ema_probs.keys()) | set(cur.keys())
+                        self._ema_probs = {
+                            k: alpha * cur.get(k, 0.0) + (1.0 - alpha) * self._ema_probs.get(k, 0.0)
+                            for k in keys
+                        }
+
+                    sorted_preds = sorted(self._ema_probs.items(), key=lambda x: -x[1])
+                    label, conf = sorted_preds[0]
+                    top3 = [
+                        {"label": l, "confidence": round(float(c), 4)}
+                        for l, c in sorted_preds[:3]
+                    ]
+
+                    if conf < threshold or label == "nothing":
+                        self._hold_label = None
+                        self._mark_gap(now)
+                        progress = 0.0
+                        hint = "Adjust hand or hold steady…"
+                    else:
+                        self._gap_start = None
+                        if label == self._locked_label:
+                            self._hold_label = None
+                            progress = 0.0
+                            hint = f"Added '{label}' — change sign or lower hand to repeat"
+                        else:
+                            if self._hold_label != label:
+                                self._hold_label = label
+                                self._hold_start = now
+                            progress = min(1.0, (now - self._hold_start) / max(hold_seconds, 0.1))
+                            hint = f"Hold '{label}' steady…"
+                            if progress >= 1.0:
+                                self._commit(label)
+                                self._locked_label = label
+                                self._hold_label = None
+                                hint = f"Added '{label}'!"
+
+            # FPS calculation
+            self._fps_frames += 1
+            dt = now - self._fps_t0
+            fps = self.snapshot["fps"]
+            if dt >= 0.5:
+                fps = self._fps_frames / dt
+                self._fps_frames = 0
+                self._fps_t0 = now
+
+            self.snapshot = {
+                "hand": hand_found,
+                "label": label,
+                "confidence": float(conf),
+                "top3": top3,
+                "hold_progress": float(progress),
+                "hint": hint,
+                "fps": float(fps),
             }
-            for probability, index in zip(top.values, top.indices)
-        ]
 
-    return {
-        "top": top_predictions,
-        "crop": detection["crop"],
-        "raw_crop": detection["raw_crop"],
-    }
+        # Draw visual annotations onto the outgoing video frame
+        box_color = (34, 211, 182) if (hand_found and conf >= threshold and label != "nothing") else (71, 179, 255)
+        draw_hand_annotations(
+            img,
+            det,
+            show_skeleton=show_skeleton,
+            box_color=box_color,
+            trail_points=trail,
+        )
+
+        # Overlay compact HUD bar at top-left
+        hud_text = (
+            f"{label}  {conf * 100:.0f}%   |   {fps:.1f} fps"
+            if hand_found
+            else f"No hand   |   {fps:.1f} fps"
+        )
+        cv2.rectangle(img, (10, 10), (310, 50), (15, 20, 34), -1)
+        cv2.putText(
+            img,
+            hud_text,
+            (20, 37),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (235, 242, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        if hand_found and progress > 0:
+            bar_w = int(300 * progress)
+            cv2.rectangle(img, (10, 52), (10 + bar_w, 58), (34, 211, 182), -1)
+
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
 
 
-# --------------------------- Page interface ---------------------------
+def pretty_label(lbl: str) -> str:
+    if lbl == "space":
+        return "␣ (space)"
+    if lbl == "del":
+        return "⌫ (del)"
+    if lbl == "nothing":
+        return "–"
+    return str(lbl).upper()
 
-st.title("🤟 ASL Sign Detection System")
+
+def speak_browser_tts(text: str):
+    safe_text = html.escape(text.lower()).replace("'", "\\'")
+    components.html(
+        f"""
+        <script>
+        if ('speechSynthesis' in window) {{
+            window.speechSynthesis.cancel();
+            const u = new SpeechSynthesisUtterance('{safe_text}');
+            window.speechSynthesis.speak(u);
+        }}
+        </script>
+        """,
+        height=0,
+    )
+
+
+# --------------------------- Sidebar settings ---------------------------
+
+st.title("🤟 SignScribe · Continuous ASL Detection")
 st.caption(
-    "Capture a hand sign with your camera and let the model predict the "
-    "corresponding ASL alphabet."
+    "Real-time continuous ASL alphabet reader with 3D MediaPipe landmarks, "
+    "dynamic motion tracking (J & Z), and MobileNetV3 fusion."
 )
 
 with st.sidebar:
     st.header("Settings")
     selected_mode = st.selectbox(
         "Prediction mode",
-        ["CNN (trained MobileNet)", "Landmark rules"],
+        [
+            "Hybrid (Landmarks + CNN + Motion)",
+            "Landmark + Motion (No CNN)",
+            "CNN (MobileNet)",
+        ],
         help=(
-            "CNN mode uses your trained best_asl_mobilenet.pth model. "
-            "Landmark rules mode uses the geometric classifier in "
-            "landmark_classifier.py."
+            "Hybrid combines background-invariant 3D landmarks with your trained "
+            "MobileNet CNN and continuous J/Z motion tracking."
         ),
     )
-    margin = st.slider(
-        "Hand crop margin",
-        min_value=0.05,
-        max_value=0.50,
-        value=float(DEFAULT_MARGIN),
-        step=0.05,
-    )
-    mirror = st.checkbox(
-        "Mirror captured image",
+    threshold = st.slider("Min confidence", 0.35, 0.95, 0.60, 0.05)
+    hold_seconds = st.slider("Hold time to type (s)", 0.3, 1.5, 0.7, 0.1)
+    margin = st.slider("Hand crop margin", 0.10, 0.45, float(DEFAULT_MARGIN), 0.05)
+    mirror_preview = st.checkbox("Mirror camera (selfie view)", value=True)
+    flip_cnn = st.checkbox(
+        "Flip hand for CNN (left/right adjust)",
         value=False,
-        help="Enable this if you want the captured image flipped like a mirror.",
+        help="Toggle if CNN confuses left vs right hands.",
+    )
+    show_skeleton = st.checkbox("Show hand skeleton overlay", value=True)
+    isolate_bg = st.checkbox(
+        "Isolate hand background (GrabCut)",
+        value=False,
+        help="Leave off when using best_asl_mobilenet.pth (trained on natural backgrounds).",
     )
     model_path = st.text_input(
-        "CNN model file",
+        "CNN model path",
         value=MODEL_PATH_DEFAULT,
-        disabled=(selected_mode == "Landmark rules"),
+        disabled=(selected_mode == "Landmark + Motion (No CNN)"),
     )
 
-mode = "Landmark rules" if selected_mode == "Landmark rules" else "CNN"
-
 model_bundle = None
-if mode == "CNN":
+if selected_mode != "Landmark + Motion (No CNN)":
     try:
         model_bundle = load_cnn_model(model_path)
         st.sidebar.success(
-            f"Model loaded · {len(model_bundle[1])} classes · {model_bundle[3]}"
+            f"CNN loaded · {len(model_bundle[1])} classes · {model_bundle[3]}"
         )
     except Exception as error:
-        st.error(f"Could not load the CNN model: {error}")
-        st.info(
-            "Check that the model file exists in the repository root and that "
-            "its filename matches the value in the sidebar."
+        if selected_mode == "CNN (MobileNet)":
+            st.error(f"Could not load CNN model: {error}")
+            st.stop()
+        st.sidebar.warning(
+            f"CNN unavailable ({error}). Running Landmark + Motion mode."
         )
-        st.stop()
+        selected_mode = "Landmark + Motion (No CNN)"
 else:
-    st.sidebar.success("Landmark classifier ready")
+    st.sidebar.success("Landmark + Motion classifier ready")
 
-try:
-    cropper = load_hand_cropper(
-        float(margin),
-        mode == "CNN",
-    )
-except Exception as error:
-    st.error(f"Could not initialize MediaPipe hand detection: {error}")
-    st.info(
-        "Check packages.txt for the Linux libraries and confirm that "
-        "hand_utils.py and the MediaPipe task model are available."
-    )
-    st.stop()
 
-left, right = st.columns([1.15, 0.85], gap="large")
+# --------------------------- Main Tabs ---------------------------
 
-with left:
-    st.subheader("Camera")
-    camera_photo = st.camera_input(
-        "Position your hand clearly in the frame, then take a picture.",
-        key="asl_camera",
-    )
+tab_live, tab_image = st.tabs(["🎥 Continuous Live Webcam", "🖼️ Test Single Image"])
 
-with right:
-    st.subheader("Prediction")
-    if camera_photo is None:
-        st.info("Your prediction will appear here after you capture an image.")
-    else:
-        try:
-            pil_image = Image.open(camera_photo).convert("RGB")
-            frame_rgb = np.array(pil_image)
-            if mirror:
-                frame_rgb = cv2.flip(frame_rgb, 1)
-            frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+with tab_live:
+    col_cam, col_panel = st.columns([1.25, 0.95], gap="large")
 
-            with st.spinner("Detecting hand and predicting sign..."):
-                result = predict_from_frame(
-                    frame_bgr,
-                    mode,
-                    model_bundle,
-                    cropper,
-                )
+    with col_cam:
+        st.subheader("Live Camera")
+        webrtc_ctx = webrtc_streamer(
+            key="asl-continuous-stream",
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=RTC_CONFIGURATION,
+            media_stream_constraints={
+                "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
+                "audio": False,
+            },
+            video_processor_factory=ASLVideoProcessor,
+            async_processing=True,
+        )
+        if webrtc_ctx.video_processor is not None:
+            webrtc_ctx.video_processor.configure(
+                mode=selected_mode,
+                model_bundle=model_bundle,
+                threshold=threshold,
+                hold_seconds=hold_seconds,
+                margin=margin,
+                isolate_bg=isolate_bg,
+                mirror_preview=mirror_preview,
+                flip_cnn=flip_cnn,
+                show_skeleton=show_skeleton,
+            )
+        st.caption(
+            "Tip: Hold a sign steady until the bar fills to type it. "
+            "Draw **J** with your pinky or **Z** with your index finger in the air!"
+        )
 
-            if result is None:
-                st.warning(
-                    "No hand detected. Keep your full hand inside the frame, "
-                    "use good lighting, and try again."
-                )
-            else:
-                best = result["top"][0]
-                st.metric(
-                    "Predicted sign",
-                    str(best["label"]).upper(),
-                    f"{best['confidence'] * 100:.1f}% confidence",
-                )
+    with col_panel:
+        st.subheader("Live Prediction & Text")
 
+        def render_live_panel():
+            proc = webrtc_ctx.video_processor
+            if proc is None:
+                st.info("Click **START** above and allow camera access for continuous detection.")
+                return
+
+            snap, current_text, _, _ = proc.get_ui_state()
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Detected Sign", pretty_label(snap["label"]))
+            m2.metric("Confidence", f"{snap['confidence'] * 100:.0f}%")
+            m3.metric("Speed", f"{snap['fps']:.1f} fps")
+
+            st.progress(max(0.0, min(1.0, snap["hold_progress"])), text=snap["hint"])
+
+            if snap["top3"]:
                 st.markdown("**Top predictions**")
-                for item in result["top"]:
-                    st.write(
-                        f"**{str(item['label']).upper()}** — "
-                        f"{item['confidence'] * 100:.1f}%"
-                    )
-                    st.progress(
-                        max(0.0, min(1.0, float(item["confidence"])))
-                    )
+                for item in snap["top3"]:
+                    lbl = pretty_label(item["label"])
+                    pct = item["confidence"]
+                    st.write(f"**{lbl}** — {pct * 100:.1f}%")
 
-                st.markdown("**Detected hand crop**")
-                crop_rgb = cv2.cvtColor(result["crop"], cv2.COLOR_BGR2RGB)
-                st.image(crop_rgb, use_container_width=True)
+            st.divider()
+            if current_text != st.session_state.get("_last_proc_text"):
+                st.session_state["live_text_display"] = current_text
+                st.session_state["_last_proc_text"] = current_text
 
-        except Exception as error:
-            st.error(f"Prediction failed: {error}")
+            edited = st.text_area(
+                "Typed text",
+                height=120,
+                key="live_text_display",
+                placeholder="Signs you hold (or trace for J / Z) appear here continuously…",
+            )
+            if edited != current_text:
+                proc.edit_text("set", edited)
+                st.session_state["_last_proc_text"] = edited
 
-st.divider()
-st.caption(
-    "Note: This version predicts from a captured camera image. "
-    "It does not run continuous live video. Continuous webcam prediction "
-    "requires a separate streaming component."
-)
+            b1, b2, b3, b4 = st.columns(4)
+            if b1.button("Space", use_container_width=True):
+                proc.edit_text("space")
+                st.rerun()
+            if b2.button("⌫ Delete", use_container_width=True):
+                proc.edit_text("backspace")
+                st.rerun()
+            if b3.button("Clear", use_container_width=True):
+                proc.edit_text("clear")
+                st.rerun()
+            if b4.button("🔊 Speak", use_container_width=True):
+                if current_text.strip():
+                    speak_browser_tts(current_text)
+
+        if hasattr(st, "fragment"):
+            @st.fragment(run_every=0.25)
+            def _auto_panel():
+                render_live_panel()
+
+            _auto_panel()
+        else:
+            render_live_panel()
+            if webrtc_ctx.state.playing:
+                time.sleep(0.25)
+                st.rerun()
+
+with tab_image:
+    st.subheader("Test on an uploaded image")
+    uploaded = st.file_uploader("Upload a hand image (JPG / PNG)", type=["jpg", "jpeg", "png"])
+    if uploaded is not None:
+        pil_img = Image.open(uploaded).convert("RGB")
+        frame_rgb = np.array(pil_img)
+        frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+
+        cropper = load_image_cropper(margin, isolate_bg)
+        det = cropper.detect(frame_bgr)
+
+        c1, c2 = st.columns(2)
+        if det is None:
+            c1.image(frame_rgb, caption="Uploaded image (MediaPipe could not locate full hand)", use_container_width=True)
+            if model_bundle is not None:
+                cnn_preds = sorted(
+                    _predict_cnn_probs(frame_bgr, model_bundle, flip_cnn=flip_cnn).items(),
+                    key=lambda x: -x[1],
+                )
+                c2.warning("Using full-image CNN fallback because hand landmarks were not detected.")
+                c2.metric("Predicted Sign", pretty_label(cnn_preds[0][0]), f"{cnn_preds[0][1]*100:.1f}%")
+                for lbl, conf in cnn_preds[:3]:
+                    c2.write(f"**{pretty_label(lbl)}** — {conf*100:.1f}%")
+            else:
+                c2.warning("No hand detected. Keep the full hand and wrist visible in good lighting.")
+        else:
+            preds = fuse_predictions(det, selected_mode, model_bundle, flip_cnn=flip_cnn)
+            annotated = draw_hand_annotations(frame_bgr.copy(), det, show_skeleton=show_skeleton)
+            c1.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), caption="Detected Hand", use_container_width=True)
+            c2.metric("Predicted Sign", pretty_label(preds[0][0]), f"{preds[0][1]*100:.1f}%")
+            for lbl, conf in preds[:3]:
+                c2.write(f"**{pretty_label(lbl)}** — {conf*100:.1f}%")
+                c2.progress(max(0.0, min(1.0, float(conf))))

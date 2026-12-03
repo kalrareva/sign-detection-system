@@ -1,23 +1,30 @@
-"""Hand detection + cropping, shared by the web app and the data collector.
+"""Hand detection, square cropping, and overlay drawing utilities.
 
-Uses MediaPipe's Tasks API (works with current MediaPipe releases). The small
-hand-landmark model file is downloaded automatically on first run.
-
-Using the same crop at training time and at inference time is what makes the
-model work on a live webcam.
+Uses MediaPipe's Tasks API (HandLandmarker) in either IMAGE mode (for single
+images) or VIDEO mode (for fast continuous webcam tracking). The ~8 MB task
+model is downloaded automatically on first run if missing.
 """
 import urllib.request
 from pathlib import Path
 
 import cv2
-import numpy as np
 import mediapipe as mp
+import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
-DEFAULT_MARGIN = 0.20  # extra space around the hand, as a fraction of hand size
-DEFAULT_BG_COLOR = (245, 245, 245)  # plain light background matching training data
+DEFAULT_MARGIN = 0.22  # extra space around the hand, as a fraction of hand size
+DEFAULT_BG_COLOR = (245, 245, 245)
 HAND_MODEL_PATH = Path(__file__).parent / "models" / "hand_landmarker.task"
+
+HAND_CONNECTIONS = (
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+)
 
 _FINGER_CHAINS = (
     (0, 1, 2, 3, 4),
@@ -51,10 +58,49 @@ def ensure_hand_model(path=HAND_MODEL_PATH):
     return path
 
 
-def isolate_hand(crop_bgr, crop_landmarks, bg_color=DEFAULT_BG_COLOR, work_size=160, pad_frac=0.20):
-    """Segment the hand from its background using MediaPipe landmarks + GrabCut,
-    then center it on a square plain background matching the model's training scale.
+def _square_crop_with_padding(bgr, cx, cy, side):
+    """Extract a square crop centered at (cx, cy), replicating border pixels at edges
+    so hands near the frame boundary are never squished into narrow rectangles.
     """
+    h, w = bgr.shape[:2]
+    side = max(16, int(round(side)))
+    half = side / 2.0
+
+    x1 = int(round(cx - half))
+    y1 = int(round(cy - half))
+    x2 = x1 + side
+    y2 = y1 + side
+
+    pad_left = max(0, -x1)
+    pad_top = max(0, -y1)
+    pad_right = max(0, x2 - w)
+    pad_bottom = max(0, y2 - h)
+
+    vx1 = max(0, x1)
+    vy1 = max(0, y1)
+    vx2 = min(w, x2)
+    vy2 = min(h, y2)
+
+    patch = bgr[vy1:vy2, vx1:vx2]
+    if patch.size == 0:
+        return None, (0, 0, 0, 0), (0, 0, 0, 0)
+
+    if pad_left or pad_top or pad_right or pad_bottom:
+        patch = cv2.copyMakeBorder(
+            patch,
+            pad_top,
+            pad_bottom,
+            pad_left,
+            pad_right,
+            borderType=cv2.BORDER_REPLICATE,
+        )
+
+    box = (max(0, x1), max(0, y1), min(w, x2), min(h, y2))
+    return patch, (x1, y1, x2, y2), box
+
+
+def isolate_hand(crop_bgr, crop_landmarks, bg_color=DEFAULT_BG_COLOR, work_size=160, pad_frac=0.0):
+    """Segment the hand from its background using MediaPipe landmarks + GrabCut."""
     h, w = crop_bgr.shape[:2]
     if h < 16 or w < 16:
         return crop_bgr
@@ -86,7 +132,7 @@ def isolate_hand(crop_bgr, crop_landmarks, bg_color=DEFAULT_BG_COLOR, work_size=
     cv2.fillConvexPoly(allowed, palm, 255)
 
     k_palm_pr = max(3, int(hand_span * 0.05) | 1)
-    k_palm_al = max(5, int(hand_span * 0.12) | 1)
+    k_palm_al = max(5, int(hand_span * 0.14) | 1)
     prob_fg = cv2.dilate(
         prob_fg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_palm_pr, k_palm_pr))
     )
@@ -94,10 +140,9 @@ def isolate_hand(crop_bgr, crop_landmarks, bg_color=DEFAULT_BG_COLOR, work_size=
         allowed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_palm_al, k_palm_al))
     )
 
-    # Keep finger thicknesses tight so gaps between spread fingers stay background
-    t_core = max(2, int(hand_span * 0.03))
-    t_prob = max(4, int(hand_span * 0.075))
-    t_allow = max(7, int(hand_span * 0.15))
+    t_core = max(2, int(hand_span * 0.035))
+    t_prob = max(4, int(hand_span * 0.085))
+    t_allow = max(7, int(hand_span * 0.16))
 
     for chain in _FINGER_CHAINS:
         for a, b in zip(chain, chain[1:]):
@@ -148,25 +193,80 @@ def isolate_hand(crop_bgr, crop_landmarks, bg_color=DEFAULT_BG_COLOR, work_size=
     return canvas
 
 
+def draw_hand_annotations(
+    bgr,
+    detection,
+    show_skeleton=True,
+    box_color=(34, 211, 182),
+    trail_points=None,
+):
+    """Draw bounding box, 21 hand landmarks, and optional motion trail onto bgr."""
+    h, w = bgr.shape[:2]
+    if detection is not None:
+        x1, y1, x2, y2 = detection["box"]
+        cv2.rectangle(bgr, (x1, y1), (x2, y2), box_color, 2)
+
+        if show_skeleton:
+            pts = [(int(px * w), int(py * h)) for px, py in detection["landmarks"]]
+            for a, b in HAND_CONNECTIONS:
+                cv2.line(bgr, pts[a], pts[b], (255, 110, 124), 2, cv2.LINE_AA)
+            for px, py in pts:
+                cv2.circle(bgr, (px, py), 4, (255, 255, 255), -1, cv2.LINE_AA)
+                cv2.circle(bgr, (px, py), 4, (92, 64, 220), 1, cv2.LINE_AA)
+
+    if trail_points and len(trail_points) >= 2:
+        pts_t = [(int(px * w), int(py * h)) for px, py in trail_points]
+        for i in range(1, len(pts_t)):
+            cv2.line(bgr, pts_t[i - 1], pts_t[i], (0, 215, 255), 3, cv2.LINE_AA)
+    return bgr
+
+
 class HandCropper:
-    def __init__(self, margin=DEFAULT_MARGIN, min_confidence=0.5, isolate_bg=True):
+    """Detect one hand and return a square crop + normalized 2D & 3D landmarks."""
+
+    def __init__(
+        self,
+        margin=DEFAULT_MARGIN,
+        min_confidence=0.35,
+        isolate_bg=False,
+        video_mode=False,
+    ):
         self.margin = margin
         self.isolate_bg = isolate_bg
+        self.video_mode = video_mode
+        self._last_ts = -1
+
+        running_mode = vision.RunningMode.VIDEO if video_mode else vision.RunningMode.IMAGE
         options = vision.HandLandmarkerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=str(ensure_hand_model())),
-            running_mode=vision.RunningMode.IMAGE,
+            running_mode=running_mode,
             num_hands=1,
             min_hand_detection_confidence=min_confidence,
+            min_hand_presence_confidence=min_confidence,
+            min_tracking_confidence=min_confidence,
         )
         self._landmarker = vision.HandLandmarker.create_from_options(options)
 
-    def detect(self, bgr):
-        """Return a dict with the cropped hand, or None if no hand is found."""
+    def detect(self, bgr, timestamp_ms=None):
+        """Return a dict with the cropped hand and landmarks, or None if no hand is found."""
+        if bgr is None or bgr.size == 0:
+            return None
         h, w = bgr.shape[:2]
         rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        result = self._landmarker.detect(
-            mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        )
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+
+        if self.video_mode:
+            if timestamp_ms is None:
+                ts = self._last_ts + 33
+            else:
+                ts = int(timestamp_ms)
+                if ts <= self._last_ts:
+                    ts = self._last_ts + 1
+            self._last_ts = ts
+            result = self._landmarker.detect_for_video(mp_img, ts)
+        else:
+            result = self._landmarker.detect(mp_img)
+
         if not result.hand_landmarks:
             return None
 
@@ -176,30 +276,32 @@ class HandCropper:
             if result.hand_world_landmarks
             else pts
         )
-        xs = np.array([p.x for p in pts]) * w
-        ys = np.array([p.y for p in pts]) * h
+        xs = np.array([p.x for p in pts], dtype=np.float32) * w
+        ys = np.array([p.y for p in pts], dtype=np.float32) * h
 
-        cx, cy = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2
-        side = max(xs.max() - xs.min(), ys.max() - ys.min()) * (1 + 2 * self.margin)
+        cx = float((xs.min() + xs.max()) * 0.5)
+        cy = float((ys.min() + ys.max()) * 0.5)
+        span = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 20.0)
+        side = span * (1.0 + 2.0 * self.margin)
 
-        x1, x2 = int(max(0, cx - side / 2)), int(min(w, cx + side / 2))
-        y1, y2 = int(max(0, cy - side / 2)), int(min(h, cy + side / 2))
-        raw_crop = bgr[y1:y2, x1:x2]
-        if raw_crop.size == 0:
+        raw_crop, sq_bounds, box = _square_crop_with_padding(bgr, cx, cy, side)
+        if raw_crop is None or raw_crop.size == 0:
             return None
 
-        cw = max(1, x2 - x1)
-        ch = max(1, y2 - y1)
-        crop_lms = [((p.x * w - x1) / cw, (p.y * h - y1) / ch) for p in pts]
-        crop = isolate_hand(raw_crop, crop_lms) if self.isolate_bg else raw_crop
+        sx1, sy1, sx2, sy2 = sq_bounds
+        cw = max(1.0, float(sx2 - sx1))
+        ch = max(1.0, float(sy2 - sy1))
+        crop_lms = [((p.x * w - sx1) / cw, (p.y * h - sy1) / ch) for p in pts]
+        crop = isolate_hand(raw_crop, crop_lms, pad_frac=0.0) if self.isolate_bg else raw_crop
 
         return {
             "crop": crop,
             "raw_crop": raw_crop,
-            "box": (x1, y1, x2, y2),
-            "box_norm": (x1 / w, y1 / h, x2 / w, y2 / h),
+            "box": box,
+            "box_norm": (box[0] / w, box[1] / h, box[2] / w, box[3] / h),
             "landmarks": [(float(p.x), float(p.y)) for p in pts],
             "world_landmarks": [(float(p.x), float(p.y), float(p.z)) for p in world_pts],
+            "frame_aspect": float(w) / max(1.0, float(h)),
         }
 
     def close(self):

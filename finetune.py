@@ -1,10 +1,10 @@
 """Fine-tune your trained model on your own webcam images (plus some Kaggle data).
 
 Example:
-  python finetune.py --base-model models/asl_resnet18.pth --custom-dir data/custom \
-      --kaggle-dir /path/to/asl_alphabet_train/asl_alphabet_train --out models/asl_resnet18_ft.pth
+  python finetune.py --base-model best_asl_mobilenet.pth --custom-dir data/custom \
+      --kaggle-dir /path/to/asl_alphabet_train/asl_alphabet_train --out models/asl_mobilenet_ft.pth
 
-Then run the app with:  python app.py --model models/asl_resnet18_ft.pth
+Then run the app with:  streamlit run app.py
 Better still: record a second session in a different place and pass it as --val-dir,
 so the validation score reflects how it behaves on genuinely new conditions.
 """
@@ -83,7 +83,7 @@ def main():
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    ckpt = torch.load(args.base_model, map_location="cpu")
+    ckpt = torch.load(args.base_model, map_location="cpu", weights_only=False)
     classes = ckpt["classes"]
     size = ckpt.get("img_size", 224)
     mean = ckpt.get("mean", [0.485, 0.456, 0.406])
@@ -132,8 +132,8 @@ def main():
         transforms.Resize((size, size)), transforms.ToTensor(), transforms.Normalize(mean, std),
     ])
 
-    train_loader = DataLoader(ImgDS(train_items, train_tf), batch_size=args.batch, shuffle=True, num_workers=2)
-    val_loader = DataLoader(ImgDS(val_items, val_tf), batch_size=args.batch, num_workers=2)
+    train_loader = DataLoader(ImgDS(train_items, train_tf), batch_size=args.batch, shuffle=True, num_workers=0)
+    val_loader = DataLoader(ImgDS(val_items, val_tf), batch_size=args.batch, num_workers=0)
 
     criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
