@@ -32,7 +32,15 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Click **START** in the **Continuous Live Webcam** tab and allow camera access:
+Run locally:
+
+```bash
+streamlit run app.py
+```
+
+In the **Continuous Live Webcam** tab:
+- **Continuous Live Stream (Cloud-Safe)** *(default)*: Uses `streamlit-camera-input-live` over HTTPS/WebSocket so continuous live detection works on Streamlit Cloud and behind firewalls without WebRTC STUN/TURN timeouts.
+- **WebRTC Live Video (STUN + TURN)**: Uses `streamlit-webrtc` with Google STUN + OpenRelay TURN (and optional `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` in Streamlit Secrets).
 - **Hybrid (Landmarks + CNN + Motion)** (default): Combines background-invariant 3D MediaPipe geometry with `best_asl_mobilenet.pth` and real-time motion tracking.
 - **Landmark + Motion (No CNN)**: 100% lighting- and background-invariant 3D geometry.
 - **CNN (MobileNet)**: Uses `best_asl_mobilenet.pth` directly with square-padded hand crops.

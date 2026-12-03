@@ -1,13 +1,17 @@
 """Streamlit continuous real-time ASL sign detection app.
 
-Uses `streamlit-webrtc` for continuous live webcam streaming, MediaPipe 3D
-hand landmarks + motion tracking ('J' and 'Z') + MobileNetV3-Small CNN fusion.
+Supports two continuous live webcam modes:
+1. Continuous Live Stream (camera-input-live): works reliably behind cloud
+   firewalls & NATs (e.g. Streamlit Community Cloud) with zero WebRTC/STUN/TURN setup.
+2. WebRTC Live Video (streamlit-webrtc): smooth low-latency streaming with
+   STUN + TURN relay support (OpenRelay / Twilio).
 
 Run locally:
     streamlit run app.py
 """
 
 import html
+import os
 import threading
 import time
 from pathlib import Path
@@ -20,8 +24,17 @@ import streamlit.components.v1 as components
 import torch
 import torch.nn as nn
 from PIL import Image
-from streamlit_webrtc import RTCConfiguration, WebRtcMode, webrtc_streamer
 from torchvision import models, transforms
+
+try:
+    from camera_input_live import camera_input_live
+except ImportError:
+    camera_input_live = None
+
+try:
+    from streamlit_webrtc import RTCConfiguration, WebRtcMode, webrtc_streamer
+except ImportError:
+    RTCConfiguration = WebRtcMode = webrtc_streamer = None
 
 from hand_utils import DEFAULT_MARGIN, HandCropper, draw_hand_annotations
 from landmark_classifier import MotionSignDetector, classify_landmarks
@@ -32,10 +45,50 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL_PATH_DEFAULT = "best_asl_mobilenet.pth"
-RTC_CONFIGURATION = RTCConfiguration(
-    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
+# Keep top title clear of the Streamlit Cloud toolbar
+st.markdown(
+    "<style>.block-container { padding-top: 2.2rem; }</style>",
+    unsafe_allow_html=True,
 )
+
+MODEL_PATH_DEFAULT = "best_asl_mobilenet.pth"
+
+
+def get_ice_servers():
+    """Return STUN/TURN ICE servers (Twilio if configured in secrets/env, else Google STUN + OpenRelay TURN)."""
+    sid = os.environ.get("TWILIO_ACCOUNT_SID")
+    token = os.environ.get("TWILIO_AUTH_TOKEN")
+    if not (sid and token):
+        try:
+            sid = st.secrets.get("TWILIO_ACCOUNT_SID")
+            token = st.secrets.get("TWILIO_AUTH_TOKEN")
+        except Exception:
+            sid = token = None
+
+    if sid and token:
+        try:
+            from streamlit_webrtc import get_twilio_ice_servers
+
+            return get_twilio_ice_servers(
+                twilio_sid=sid,
+                twilio_token=token,
+            )
+        except Exception:
+            pass
+
+    return [
+        {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]},
+        {
+            "urls": [
+                "stun:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:80",
+                "turn:openrelay.metered.ca:443",
+                "turns:openrelay.metered.ca:443",
+            ],
+            "username": "openrelayproject",
+            "credential": "openrelayproject",
+        },
+    ]
 
 
 @st.cache_resource
@@ -91,7 +144,7 @@ def load_cnn_model(model_path: str):
 
 @st.cache_resource
 def load_image_cropper(margin: float, isolate_bg: bool):
-    """Cached IMAGE-mode MediaPipe hand detector for the single-image test tab."""
+    """Cached IMAGE-mode MediaPipe hand detector."""
     return HandCropper(
         margin=margin,
         min_confidence=0.30,
@@ -118,7 +171,7 @@ def fuse_predictions(detection, mode, model_bundle, flip_cnn=False):
         detection["world_landmarks"],
         frame_aspect=detection.get("frame_aspect", 1.0),
     )
-    if mode == "Landmark + Motion" or model_bundle is None:
+    if mode == "Landmark + Motion (No CNN)" or model_bundle is None:
         return lm_list
 
     cnn_dict = _predict_cnn_probs(detection["crop"], model_bundle, flip_cnn=flip_cnn)
@@ -146,28 +199,27 @@ def fuse_predictions(detection, mode, model_bundle, flip_cnn=False):
     return sorted(fused.items(), key=lambda x: -x[1])
 
 
-class ASLVideoProcessor:
-    """Thread-safe continuous WebRTC frame processor with smoothing & hold-to-type."""
+class SignStreamPipeline:
+    """Shared thread-safe continuous detection, EMA smoothing & hold-to-type state."""
 
-    def __init__(self):
+    def __init__(self, video_mode=True):
         self._lock = threading.Lock()
+        self._video_mode = video_mode
         self._cropper = None
         self._cropper_cfg = None
         self._motion = MotionSignDetector()
         self._model_bundle = None
 
-        # Configurable settings updated from Streamlit UI
         self.mode = "Hybrid (Landmarks + CNN + Motion)"
-        self.threshold = 0.65
+        self.threshold = 0.60
         self.hold_seconds = 0.70
         self.margin = float(DEFAULT_MARGIN)
         self.isolate_bg = False
         self.mirror_preview = True
         self.flip_cnn = False
         self.show_skeleton = True
-        self.ema_alpha = 0.42
+        self.ema_alpha = 0.45
 
-        # Runtime tracking state
         self._ema_probs = {}
         self._hold_label = None
         self._hold_start = 0.0
@@ -177,7 +229,6 @@ class ASLVideoProcessor:
         self._fps_t0 = time.monotonic()
         self._fps_frames = 0
 
-        # Public snapshot read by Streamlit UI
         self.text = ""
         self.last_committed = None
         self.commit_count = 0
@@ -237,9 +288,9 @@ class ASLVideoProcessor:
                 self._cropper.close()
             self._cropper = HandCropper(
                 margin=margin,
-                min_confidence=0.35,
+                min_confidence=0.32,
                 isolate_bg=isolate_bg,
-                video_mode=True,
+                video_mode=self._video_mode,
             )
             self._cropper_cfg = cfg
 
@@ -256,12 +307,13 @@ class ASLVideoProcessor:
     def _mark_gap(self, now: float):
         if self._gap_start is None:
             self._gap_start = now
-        if now - self._gap_start > 0.40:
+        if now - self._gap_start > 0.45:
             self._locked_label = None
 
-    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
-        img = frame.to_ndarray(format="bgr24")
+    def process_bgr(self, bgr: np.ndarray) -> np.ndarray:
+        """Process one BGR frame, update state, and return annotated BGR frame."""
         now = time.monotonic()
+        img = bgr.copy()
 
         with self._lock:
             mirror = self.mirror_preview
@@ -283,7 +335,7 @@ class ASLVideoProcessor:
 
             trail = []
             if det is None:
-                if now - self._last_hand_ts > 0.35:
+                if now - self._last_hand_ts > 0.45:
                     self._ema_probs.clear()
                     self._motion.reset()
                 self._hold_label = None
@@ -295,7 +347,6 @@ class ASLVideoProcessor:
                 hand_found = True
                 self._last_hand_ts = now
 
-                # Check continuous motion signs ('J' and 'Z') in Hybrid / Landmark modes
                 motion_lbl, motion_conf, trail = (None, 0.0, [])
                 if mode != "CNN (MobileNet)":
                     motion_lbl, motion_conf, trail = self._motion.update(
@@ -316,7 +367,6 @@ class ASLVideoProcessor:
                     progress = 1.0
                     hint = f"Motion sign '{label}' added!"
                 else:
-                    # Static classification + EMA smoothing
                     raw_preds = fuse_predictions(
                         det,
                         mode,
@@ -363,7 +413,6 @@ class ASLVideoProcessor:
                                 self._hold_label = None
                                 hint = f"Added '{label}'!"
 
-            # FPS calculation
             self._fps_frames += 1
             dt = now - self._fps_t0
             fps = self.snapshot["fps"]
@@ -382,8 +431,11 @@ class ASLVideoProcessor:
                 "fps": float(fps),
             }
 
-        # Draw visual annotations onto the outgoing video frame
-        box_color = (34, 211, 182) if (hand_found and conf >= threshold and label != "nothing") else (71, 179, 255)
+        box_color = (
+            (34, 211, 182)
+            if (hand_found and conf >= threshold and label != "nothing")
+            else (71, 179, 255)
+        )
         draw_hand_annotations(
             img,
             det,
@@ -392,13 +444,12 @@ class ASLVideoProcessor:
             trail_points=trail,
         )
 
-        # Overlay compact HUD bar at top-left
         hud_text = (
             f"{label}  {conf * 100:.0f}%   |   {fps:.1f} fps"
             if hand_found
             else f"No hand   |   {fps:.1f} fps"
         )
-        cv2.rectangle(img, (10, 10), (310, 50), (15, 20, 34), -1)
+        cv2.rectangle(img, (10, 10), (320, 50), (15, 20, 34), -1)
         cv2.putText(
             img,
             hud_text,
@@ -410,10 +461,19 @@ class ASLVideoProcessor:
             cv2.LINE_AA,
         )
         if hand_found and progress > 0:
-            bar_w = int(300 * progress)
+            bar_w = int(310 * progress)
             cv2.rectangle(img, (10, 52), (10 + bar_w, 58), (34, 211, 182), -1)
 
-        return av.VideoFrame.from_ndarray(img, format="bgr24")
+        return img
+
+
+class ASLVideoProcessor(SignStreamPipeline):
+    """WebRTC adapter wrapping SignStreamPipeline."""
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        bgr = frame.to_ndarray(format="bgr24")
+        annotated = self.process_bgr(bgr)
+        return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
 
 def pretty_label(lbl: str) -> str:
@@ -442,6 +502,55 @@ def speak_browser_tts(text: str):
     )
 
 
+def render_prediction_and_text(pipeline: SignStreamPipeline, key_prefix: str):
+    """Render live prediction metrics, top-3 list, and typed text editor."""
+    snap, current_text, _, _ = pipeline.get_ui_state()
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Detected Sign", pretty_label(snap["label"]))
+    m2.metric("Confidence", f"{snap['confidence'] * 100:.0f}%")
+    m3.metric("Speed", f"{snap['fps']:.1f} fps")
+
+    st.progress(max(0.0, min(1.0, snap["hold_progress"])), text=snap["hint"])
+
+    if snap["top3"]:
+        st.markdown("**Top predictions**")
+        for item in snap["top3"]:
+            lbl = pretty_label(item["label"])
+            pct = item["confidence"]
+            st.write(f"**{lbl}** — {pct * 100:.1f}%")
+
+    st.divider()
+    text_key = f"{key_prefix}_text_display"
+    last_key = f"{key_prefix}_last_text"
+    if current_text != st.session_state.get(last_key):
+        st.session_state[text_key] = current_text
+        st.session_state[last_key] = current_text
+
+    edited = st.text_area(
+        "Typed text",
+        height=120,
+        key=text_key,
+        placeholder="Signs you hold (or trace for J / Z) appear here continuously…",
+    )
+    if edited != current_text:
+        pipeline.edit_text("set", edited)
+        st.session_state[last_key] = edited
+
+    b1, b2, b3, b4 = st.columns(4)
+    if b1.button("Space", key=f"{key_prefix}_sp", use_container_width=True):
+        pipeline.edit_text("space")
+        st.rerun()
+    if b2.button("⌫ Delete", key=f"{key_prefix}_bs", use_container_width=True):
+        pipeline.edit_text("backspace")
+        st.rerun()
+    if b3.button("Clear", key=f"{key_prefix}_cl", use_container_width=True):
+        pipeline.edit_text("clear")
+        st.rerun()
+    if b4.button("🔊 Speak", key=f"{key_prefix}_tts", use_container_width=True):
+        if current_text.strip():
+            speak_browser_tts(current_text)
+
+
 # --------------------------- Sidebar settings ---------------------------
 
 st.title("🤟 SignScribe · Continuous ASL Detection")
@@ -452,6 +561,26 @@ st.caption(
 
 with st.sidebar:
     st.header("Settings")
+    stream_backend = st.radio(
+        "Camera streaming mode",
+        [
+            "Continuous Live Stream (Cloud-Safe)",
+            "WebRTC Live Video (STUN + TURN)",
+        ],
+        help=(
+            "'Continuous Live Stream' works over HTTPS without WebRTC STUN/TURN "
+            "and avoids firewall connection timeouts on Streamlit Cloud."
+        ),
+    )
+    debounce_ms = st.slider(
+        "Stream refresh interval (ms)",
+        min_value=100,
+        max_value=500,
+        value=180,
+        step=20,
+        disabled=(stream_backend != "Continuous Live Stream (Cloud-Safe)"),
+        help="Lower values give faster continuous updates in Cloud-Safe stream mode.",
+    )
     selected_mode = st.selectbox(
         "Prediction mode",
         [
@@ -511,100 +640,117 @@ tab_live, tab_image = st.tabs(["🎥 Continuous Live Webcam", "🖼️ Test Sing
 with tab_live:
     col_cam, col_panel = st.columns([1.25, 0.95], gap="large")
 
-    with col_cam:
-        st.subheader("Live Camera")
-        webrtc_ctx = webrtc_streamer(
-            key="asl-continuous-stream",
-            mode=WebRtcMode.SENDRECV,
-            rtc_configuration=RTC_CONFIGURATION,
-            media_stream_constraints={
-                "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
-                "audio": False,
-            },
-            video_processor_factory=ASLVideoProcessor,
-            async_processing=True,
-        )
-        if webrtc_ctx.video_processor is not None:
-            webrtc_ctx.video_processor.configure(
-                mode=selected_mode,
-                model_bundle=model_bundle,
-                threshold=threshold,
-                hold_seconds=hold_seconds,
-                margin=margin,
-                isolate_bg=isolate_bg,
-                mirror_preview=mirror_preview,
-                flip_cnn=flip_cnn,
-                show_skeleton=show_skeleton,
-            )
-        st.caption(
-            "Tip: Hold a sign steady until the bar fills to type it. "
-            "Draw **J** with your pinky or **Z** with your index finger in the air!"
+    if stream_backend == "Continuous Live Stream (Cloud-Safe)":
+        if "cloud_pipeline" not in st.session_state:
+            st.session_state["cloud_pipeline"] = SignStreamPipeline(video_mode=True)
+        cloud_pipeline: SignStreamPipeline = st.session_state["cloud_pipeline"]
+        cloud_pipeline.configure(
+            mode=selected_mode,
+            model_bundle=model_bundle,
+            threshold=threshold,
+            hold_seconds=hold_seconds,
+            margin=margin,
+            isolate_bg=isolate_bg,
+            mirror_preview=mirror_preview,
+            flip_cnn=flip_cnn,
+            show_skeleton=show_skeleton,
         )
 
-    with col_panel:
-        st.subheader("Live Prediction & Text")
+        with col_cam:
+            st.subheader("Live Camera")
+            if camera_input_live is None:
+                st.error(
+                    "`streamlit-camera-input-live` is not installed. "
+                    "Install it or switch to WebRTC mode."
+                )
+            else:
+                live_img = camera_input_live(
+                    debounce=debounce_ms,
+                    show_controls=True,
+                    key="asl_live_stream",
+                )
+                if live_img is not None:
+                    raw_bytes = live_img.getvalue()
+                    arr = np.frombuffer(raw_bytes, np.uint8)
+                    bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if bgr is not None:
+                        annotated_bgr = cloud_pipeline.process_bgr(bgr)
+                        annotated_rgb = cv2.cvtColor(annotated_bgr, cv2.COLOR_BGR2RGB)
+                        st.image(
+                            annotated_rgb,
+                            caption="Detected hand & live prediction",
+                            use_container_width=True,
+                        )
+                else:
+                    st.info("Allow camera access above to start continuous sign detection.")
 
-        def render_live_panel():
-            proc = webrtc_ctx.video_processor
-            if proc is None:
-                st.info("Click **START** above and allow camera access for continuous detection.")
-                return
-
-            snap, current_text, _, _ = proc.get_ui_state()
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Detected Sign", pretty_label(snap["label"]))
-            m2.metric("Confidence", f"{snap['confidence'] * 100:.0f}%")
-            m3.metric("Speed", f"{snap['fps']:.1f} fps")
-
-            st.progress(max(0.0, min(1.0, snap["hold_progress"])), text=snap["hint"])
-
-            if snap["top3"]:
-                st.markdown("**Top predictions**")
-                for item in snap["top3"]:
-                    lbl = pretty_label(item["label"])
-                    pct = item["confidence"]
-                    st.write(f"**{lbl}** — {pct * 100:.1f}%")
-
-            st.divider()
-            if current_text != st.session_state.get("_last_proc_text"):
-                st.session_state["live_text_display"] = current_text
-                st.session_state["_last_proc_text"] = current_text
-
-            edited = st.text_area(
-                "Typed text",
-                height=120,
-                key="live_text_display",
-                placeholder="Signs you hold (or trace for J / Z) appear here continuously…",
+            st.caption(
+                "Tip: Hold a sign steady until the bar fills to type it. "
+                "Draw **J** with your pinky or **Z** with your index finger in the air!"
             )
-            if edited != current_text:
-                proc.edit_text("set", edited)
-                st.session_state["_last_proc_text"] = edited
 
-            b1, b2, b3, b4 = st.columns(4)
-            if b1.button("Space", use_container_width=True):
-                proc.edit_text("space")
-                st.rerun()
-            if b2.button("⌫ Delete", use_container_width=True):
-                proc.edit_text("backspace")
-                st.rerun()
-            if b3.button("Clear", use_container_width=True):
-                proc.edit_text("clear")
-                st.rerun()
-            if b4.button("🔊 Speak", use_container_width=True):
-                if current_text.strip():
-                    speak_browser_tts(current_text)
+        with col_panel:
+            st.subheader("Live Prediction & Text")
+            render_prediction_and_text(cloud_pipeline, key_prefix="cloud")
 
-        if hasattr(st, "fragment"):
-            @st.fragment(run_every=0.25)
-            def _auto_panel():
-                render_live_panel()
+    else:
+        with col_cam:
+            st.subheader("Live Camera (WebRTC)")
+            if webrtc_streamer is None:
+                st.error("`streamlit-webrtc` is not installed.")
+                webrtc_ctx = None
+            else:
+                rtc_config = RTCConfiguration({"iceServers": get_ice_servers()})
+                webrtc_ctx = webrtc_streamer(
+                    key="asl-continuous-stream",
+                    mode=WebRtcMode.SENDRECV,
+                    rtc_configuration=rtc_config,
+                    media_stream_constraints={
+                        "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
+                        "audio": False,
+                    },
+                    video_processor_factory=ASLVideoProcessor,
+                    async_processing=True,
+                )
+                if webrtc_ctx.video_processor is not None:
+                    webrtc_ctx.video_processor.configure(
+                        mode=selected_mode,
+                        model_bundle=model_bundle,
+                        threshold=threshold,
+                        hold_seconds=hold_seconds,
+                        margin=margin,
+                        isolate_bg=isolate_bg,
+                        mirror_preview=mirror_preview,
+                        flip_cnn=flip_cnn,
+                        show_skeleton=show_skeleton,
+                    )
+            st.caption(
+                "If WebRTC hangs behind a firewall/NAT, switch **Camera streaming mode** "
+                "in the sidebar to **Continuous Live Stream (Cloud-Safe)**."
+            )
 
-            _auto_panel()
-        else:
-            render_live_panel()
-            if webrtc_ctx.state.playing:
-                time.sleep(0.25)
-                st.rerun()
+        with col_panel:
+            st.subheader("Live Prediction & Text")
+
+            def render_webrtc_panel():
+                if webrtc_ctx is None or webrtc_ctx.video_processor is None:
+                    st.info(
+                        "Click **START** above and allow camera access for continuous detection."
+                    )
+                    return
+                render_prediction_and_text(webrtc_ctx.video_processor, key_prefix="webrtc")
+
+            if hasattr(st, "fragment"):
+                @st.fragment(run_every=0.25)
+                def _auto_panel():
+                    render_webrtc_panel()
+
+                _auto_panel()
+            else:
+                render_webrtc_panel()
+                if webrtc_ctx is not None and webrtc_ctx.state.playing:
+                    time.sleep(0.25)
+                    st.rerun()
 
 with tab_image:
     st.subheader("Test on an uploaded image")
@@ -619,7 +765,11 @@ with tab_image:
 
         c1, c2 = st.columns(2)
         if det is None:
-            c1.image(frame_rgb, caption="Uploaded image (MediaPipe could not locate full hand)", use_container_width=True)
+            c1.image(
+                frame_rgb,
+                caption="Uploaded image (MediaPipe could not locate full hand)",
+                use_container_width=True,
+            )
             if model_bundle is not None:
                 cnn_preds = sorted(
                     _predict_cnn_probs(frame_bgr, model_bundle, flip_cnn=flip_cnn).items(),

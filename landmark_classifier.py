@@ -381,7 +381,7 @@ class MotionSignDetector:
         return None, 0.0, []
 
     def _check_j(self):
-        if len(self._j_pts) < 6:
+        if len(self._j_pts) < 5:
             return 0.0
         duration = self._j_pts[-1][0] - self._j_pts[0][0]
         if duration < 0.30:
@@ -414,7 +414,7 @@ class MotionSignDetector:
         return 0.0
 
     def _check_z(self):
-        if len(self._z_pts) < 8:
+        if len(self._z_pts) < 6:
             return 0.0
         duration = self._z_pts[-1][0] - self._z_pts[0][0]
         if duration < 0.40:
