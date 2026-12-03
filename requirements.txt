@@ -4,3 +4,4 @@ torchvision>=0.17
 numpy
 pillow
 mediapipe>=0.10.14
+opencv-python-headless
