@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SignScribe · ASL alphabet reader</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo">✋</span>
+      <div>
+        <h1>SignScribe</h1>
+        <p>Real-time ASL alphabet reader</p>
+      </div>
+    </div>
+    <div id="status" class="pill pill-idle"><span class="dot"></span><span id="statusText">Connecting…</span></div>
+  </header>
+
+  <div id="errorBanner" class="banner" hidden></div>
+
+  <main class="layout">
+    <section class="card camera">
+      <div class="stage" id="stage">
+        <video id="video" playsinline muted></video>
+        <canvas id="overlay"></canvas>
+        <div class="placeholder" id="placeholder">
+          <div class="big">📷</div>
+          <p>Press <b>Start camera</b> and show a hand sign</p>
+        </div>
+        <div class="hud" id="hud" hidden>
+          <span id="fps">– fps</span>
+          <span id="latency">– ms</span>
+        </div>
+      </div>
+      <div class="row">
+        <button id="toggleBtn" class="btn primary">Start camera</button>
+        <p class="hint">Good light + plain background gives the best results.</p>
+      </div>
+    </section>
+
+    <aside class="side">
+      <section class="card predict">
+        <div class="ring-wrap">
+          <svg class="ring" viewBox="0 0 120 120" aria-hidden="true">
+            <circle class="ring-bg" cx="60" cy="60" r="54" />
+            <circle class="ring-fg" id="ringFg" cx="60" cy="60" r="54" />
+          </svg>
+          <div class="letter" id="letter">–</div>
+        </div>
+        <div class="conf">
+          <div class="conf-head"><span>Confidence</span><b id="confText">0%</b></div>
+          <div class="bar"><div id="confBar"></div></div>
+        </div>
+        <ul class="top3" id="top3"></ul>
+        <p class="hint center" id="holdHint">Hold a sign steady to type it</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>Text</h2>
+          <span class="muted" id="charCount">0 chars</span>
+        </div>
+        <textarea id="output" rows="4" placeholder="Letters you sign appear here…"></textarea>
+        <div class="btns">
+          <button class="btn" id="spaceBtn">Space</button>
+          <button class="btn" id="backBtn">⌫ Delete</button>
+          <button class="btn" id="clearBtn">Clear</button>
+          <button class="btn" id="copyBtn">Copy</button>
+          <button class="btn accent" id="speakBtn">🔊 Speak</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Settings</h2>
+        <label class="field">
+          <span>Min. confidence <b id="thrVal">80%</b></span>
+          <input type="range" id="thr" min="0.5" max="0.99" step="0.01" value="0.8" />
+        </label>
+        <label class="field">
+          <span>Hold time <b id="holdVal">0.7 s</b></span>
+          <input type="range" id="hold" min="300" max="1500" step="50" value="700" />
+        </label>
+        <label class="check"><input type="checkbox" id="showLm" checked /> Show hand skeleton</label>
+        <label class="check"><input type="checkbox" id="beep" checked /> Beep when a letter is added</label>
+        <label class="check"><input type="checkbox" id="flip" /> Flip frame for the model <small>(try this if left/right hand is confused)</small></label>
+      </section>
+    </aside>
+  </main>
+
+  <footer>Tip: to type a double letter (e.g. “LL”), lower your hand briefly between the two signs.</footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>

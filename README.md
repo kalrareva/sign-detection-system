@@ -1,176 +1,65 @@
-# Sign Language Detection & Translation System
+# SignScribe – real-time ASL alphabet reader
 
-An end-to-end Computer Vision and Deep Learning system that translates American Sign Language (ASL) fingerspelling into text in real time from a live webcam feed.
-
-Built with **MediaPipe Hand Landmark Detection**, a **1D Convolutional Neural Network (CNN)** (PyTorch), a **Random Forest Classifier** (scikit-learn), **OpenCV** real-time video processing with a HUD overlay, and **Text-to-Speech (TTS)** voice synthesis.
-
----
-
-## 🚀 Key Features
-
-- **Real-Time Hand Landmark Tracking**: Tracks 21 3D hand landmarks per frame at 30+ FPS using MediaPipe's modern `mediapipe.tasks` API.
-- **Dual Classifier Architecture**:
-  - **1D-CNN (PyTorch)**: A 1D Convolutional Neural Network that captures spatial curvature and joint relations across kinematic finger chains with data augmentation (rotation, scaling, Gaussian jitter).
-  - **Random Forest (scikit-learn)**: Fast ensemble baseline classifier.
-  - **Live Model Switching**: Press `M` during live camera inference to hot-swap between CNN and Random Forest models on the fly.
-- **Translation & Scale Invariance**: Normalizes landmarks relative to the wrist origin and hand size, ensuring recognition is invariant to hand distance and screen position.
-- **Hold-to-Confirm Typing**: Stabilizes predictions with a dynamic hold buffer and visual progress meter to prevent accidental noise while moving hands.
-- **Text-to-Speech (TTS)**: Press `ENTER` or `S` to speak the translated sentence aloud.
-- **Browser Demo (Streamlit + WebRTC)**: Optional web app ready to deploy to Hugging Face Spaces or Streamlit Cloud.
-
----
-
-## 🧠 System Architecture
+Webcam → MediaPipe hand detection → crop → ResNet18 → letters → text (with speech output).
 
 ```
-Webcam Video Stream (OpenCV / WebRTC)
-                  │
-                  ▼
-   MediaPipe HandLandmarker (Tasks API)
-                  │
-                  ▼ (21 3D Hand Landmarks: x, y, z)
-       Coordinate Normalization
-    (Wrist Origin Shift + Bone Scale)
-                  │
-                  ▼ (Normalized 63-dim Feature Vector)
-      ┌───────────────────────────┐
-      │  Classifier Selection [M] │
-      ├─────────────┬─────────────┤
-      ▼             ▼             ▼
-   1D-CNN      RandomForest     (Custom)
-  (PyTorch)   (scikit-learn)
-      │             │
-      └──────┬──────┘
-             ▼ (Predicted Sign + Confidence Score)
-   Hold-to-Confirm Temporal Buffer
-             │
-             ▼
-  Real-Time HUD Overlay & Sentence Buffer
-             │
-             ▼
-   Text-to-Speech (TTS) Voice Engine
+asl-app/
+├── app.py            Flask server (loads the model, /api/predict)
+├── hand_utils.py     hand detection + cropping (shared everywhere)
+├── collect_data.py   record your own webcam training images
+├── finetune.py       fine-tune the model on your own images
+├── templates/index.html, static/style.css, static/app.js   the web UI
+├── models/           put asl_resnet18.pth here
+└── requirements.txt
 ```
 
----
+## 1. Setup (Python 3.9 – 3.12)
 
-## 📋 Project Structure
-
-```
-sign-detection-system/
-├── app.py                      # Browser-based demo (Streamlit + WebRTC)
-├── download_model.py           # Downloads MediaPipe hand landmark model
-├── requirements.txt            # Project dependencies
-├── README.md                   # Complete documentation
-├── data/
-│   └── landmarks.csv           # Collected landmark training dataset
-├── models/
-│   ├── hand_landmarker.task    # MediaPipe hand tracking model (~7.8MB)
-│   ├── sign_classifier.pkl     # Trained Random Forest classifier
-│   ├── sign_classifier_cnn.pth # Trained 1D-CNN model weights (PyTorch)
-│   ├── cnn_classes.json        # Class label mapping for CNN
-│   ├── cnn_confusion_matrix.png# CNN confusion matrix plot
-│   ├── cnn_training_curves.png # CNN loss & accuracy curves
-│   └── confusion_matrix.png    # Random Forest confusion matrix plot
-└── src/
-    ├── config.py               # Hyperparameters, paths, and sign labels
-    ├── utils.py                # Landmark extraction, normalization & drawing
-    ├── model_cnn.py            # 1D-CNN PyTorch architecture & wrapper
-    ├── collect_data.py         # Step 1: Webcam training data collector
-    ├── train_model.py          # Step 2a: Train Random Forest classifier
-    ├── train_cnn.py            # Step 2b: Train 1D-CNN classifier (Deep Learning)
-    └── realtime_translate.py   # Step 3: Real-time OpenCV translator with HUD & TTS
-```
-
----
-
-## 🛠️ Installation & Setup
-
-### 1. Create and Activate Virtual Environment
-
-```powershell
-# Windows PowerShell
+```bash
 python -m venv venv
-.\venv\Scripts\Activate.ps1
-```
-
-### 2. Install Dependencies
-
-```powershell
+venv\Scripts\activate          # Windows
+# source venv/bin/activate     # macOS / Linux
 pip install -r requirements.txt
 ```
 
-### 3. Download Hand Landmarker Model (One-Time)
+Copy `asl_resnet18.pth` (from the Colab notebook) into `models/`.
+The first run also downloads a small MediaPipe hand model (`models/hand_landmarker.task`, ~8 MB), so you need internet once.
 
-```powershell
-python download_model.py
+## 2. Run the app
+
+```bash
+python app.py --model models/asl_resnet18.pth
 ```
 
----
+Open http://localhost:5000, click **Start camera**, allow camera access, and hold a sign steady.
+The ring around the letter fills up; when it completes, the letter is added to the text box.
 
-## 🎮 How to Run
+Controls: Space / Delete / Clear / Copy / Speak buttons, min-confidence and hold-time sliders,
+skeleton overlay, beep, and a "flip frame" option (try it if the model seems to confuse left/right hands).
+The dataset's special classes work too: signing `space` adds a space, `del` removes a character.
 
-### 1. Live Real-Time Translator (OpenCV)
+## 3. If it works worse on your webcam than in Colab (very common)
 
-```powershell
-python src/realtime_translate.py
+The Kaggle dataset has near-identical backgrounds and lighting, so the model must be adapted to *your* conditions:
+
+```bash
+python collect_data.py                       # record 15-20 s per letter (TAB = start/stop)
+python finetune.py --kaggle-dir <path to asl_alphabet_train/asl_alphabet_train>
+python app.py --model models/asl_resnet18_ft.pth
 ```
 
-Optional arguments:
-- `python src/realtime_translate.py --model cnn` (Force 1D-CNN model)
-- `python src/realtime_translate.py --model rf`  (Force Random Forest model)
+For an honest score, record a second session in a different spot/lighting and pass it as `--val-dir data/custom_val`
+(use `collect_data.py --out data/custom_val`).
 
-**Interactive Controls**:
-| Key | Action |
-|:---|:---|
-| **Hold Sign** | Fills hold meter and types letter after ~0.5s |
-| `SPACE` | Insert space between words |
-| `BACKSPACE` | Delete last character |
-| `C` | Clear sentence |
-| `S` or `ENTER` | **Speak sentence aloud (Text-to-Speech)** |
-| `M` | **Toggle between 1D-CNN and Random Forest live** |
-| `Q` or `ESC` | Quit application |
+## Troubleshooting
 
----
-
-### 2. Train the Classifiers
-
-#### Option A: Train 1D-CNN (Deep Learning)
-```powershell
-python src/train_cnn.py
-```
-- Trains for 40 epochs with geometric augmentation (rotation, jitter, scaling).
-- Outputs classification report, `models/cnn_training_curves.png`, and `models/cnn_confusion_matrix.png`.
-
-#### Option B: Train Random Forest
-```powershell
-python src/train_model.py
-```
-- Trains Random Forest on landmark vectors and outputs `models/confusion_matrix.png`.
-
----
-
-### 3. Collect More Training Data (Optional)
-
-```powershell
-python src/collect_data.py
-```
-- Hold hand sign in camera view and hold `SPACE` to record samples.
-- Press `N` to move to the next sign early; `Q` to save and exit.
-
----
-
-### 4. Run the Streamlit Browser App
-
-```powershell
-streamlit run app.py
-```
-
----
-
-## 🔬 Deep Learning Model Architecture (1D-CNN)
-
-The `SignLandmarkCNN` is designed specifically for hand skeleton topology:
-1. **Input Shape**: `(Batch, Channels=3, Length=21)` representing `(x, y, z)` spatial coordinates across 21 joint landmarks.
-2. **Conv Block 1**: `Conv1d(3, 32)` → `BatchNorm1d` → `ReLU` → `Conv1d(32, 64)` → `BatchNorm1d` → `ReLU` → `MaxPool1d(2)`.
-3. **Conv Block 2**: `Conv1d(64, 128)` → `BatchNorm1d` → `ReLU` → `Conv1d(128, 128)` → `BatchNorm1d` → `ReLU` → `AdaptiveAvgPool1d(1)`.
-4. **Classification Head**: `Linear(128, 64)` → `BatchNorm1d` → `ReLU` → `Dropout(0.3)` → `Linear(64, num_classes)`.
+| Problem | Fix |
+|---|---|
+| "Could not load model" banner | Check the path given to `--model` |
+| Camera does not start | Use `http://localhost:5000` (not an IP address), allow camera permission, close other apps using the camera |
+| Slow / laggy | Close other apps; lower the video load by using a GPU build of PyTorch if you have one |
+| `mediapipe` install error | Use Python 3.9–3.12 (64-bit) and run `pip install --upgrade pip` first |
+| "Could not download the hand model" | The first run downloads `models/hand_landmarker.task` (~8 MB). Download it manually from the URL shown in the error and put it in `models/` |
+| Letters flicker | Raise min-confidence or hold time; improve lighting; record data with `collect_data.py` |
+| J and Z never work | They are motion signs; a single-frame model can only guess them |
+| Confuses M/N/S/T or A/E | Normal for image-only models; more of your own data per letter helps most |

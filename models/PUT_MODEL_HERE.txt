@@ -1,0 +1,1 @@
+Copy asl_resnet18.pth (downloaded from your Colab notebook) into this folder.

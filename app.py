@@ -1,188 +1,162 @@
+"""Flask backend for the real-time ASL alphabet reader.
+
+Run:  python app.py --model models/asl_resnet18.pth
+Open: http://localhost:5000
 """
-Web Browser Demo: Streamlit + WebRTC Sign Language Translator.
-
-Runs in the browser via WebRTC with live MediaPipe hand landmark extraction
-and support for both 1D-CNN (PyTorch) and Random Forest (scikit-learn) classifiers.
-
-Run locally with:
-    streamlit run app.py
-"""
-
-import os
-import sys
+import argparse
+import threading
 import time
-from collections import deque
+from pathlib import Path
 
-import av
 import cv2
-import joblib
-import streamlit as st
-from streamlit_webrtc import webrtc_streamer, WebRtcMode
+import numpy as np
+import torch
+import torch.nn as nn
+from flask import Flask, jsonify, render_template, request
+from PIL import Image
+from torchvision import models, transforms
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
-from config import (
-    HAND_LANDMARKER_MODEL_PATH,
-    CLASSIFIER_PATH,
-    CNN_MODEL_PATH,
-    CNN_CLASSES_PATH,
-    CNN_CONFUSION_MATRIX_PATH,
-    CONFUSION_MATRIX_PATH,
-    CONFIDENCE_THRESHOLD,
-    HOLD_FRAMES_TO_CONFIRM,
-    CONFIRM_COOLDOWN_FRAMES,
-)
-from utils import HandLandmarker, normalize_landmarks, draw_landmarks
+from hand_utils import DEFAULT_MARGIN, HandCropper
+from landmark_classifier import classify_landmarks
+
+app = Flask(__name__)
+
+STATE = {"model": None, "classes": [], "tf": None, "device": "cpu", "error": None, "mode": "cnn"}
+CROPPER = None
+LOCK = threading.Lock()  # MediaPipe and the model are used one request at a time
 
 
-st.set_page_config(
-    page_title="Sign Language Detection System",
-    page_icon="🤟",
-    layout="wide"
-)
+def load_model(path):
+    ckpt = torch.load(path, map_location="cpu")
+    classes = ckpt["classes"]
+    size = ckpt.get("img_size", 224)  # 224x224 for MobileNet
+    mean = ckpt.get("mean", [0.485, 0.456, 0.406])
+    std = ckpt.get("std", [0.229, 0.224, 0.225])
+    
+    # Get state dictionary (handles both key names)
+    state_dict = ckpt.get("model_state_dict", ckpt.get("state_dict"))
 
-st.title("🤟 Real-Time Sign Language Detection & Translation")
-st.markdown(
-    "Translates American Sign Language (ASL) fingerspelling into text live via your webcam. "
-    "Features **MediaPipe Hand Landmark Detection**, **1D-CNN & Random Forest Classification**, and **Real-Time Video Processing**."
-)
-
-# Sidebar settings
-st.sidebar.header("⚙️ Configuration")
-
-model_choice = st.sidebar.radio(
-    "Select Classifier Architecture",
-    ["1D-CNN (PyTorch)", "Random Forest (scikit-learn)"]
-)
-
-confidence_slider = st.sidebar.slider(
-    "Confidence Threshold",
-    min_value=0.50,
-    max_value=0.95,
-    value=float(CONFIDENCE_THRESHOLD),
-    step=0.05
-)
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("Supported Alphabet")
-st.sidebar.write("A, B, C, D, E, F, I, L, O, U, V, Y")
-
-
-@st.cache_resource
-def load_model(choice):
-    if not os.path.exists(HAND_LANDMARKER_MODEL_PATH):
-        return None, None, "MediaPipe hand landmarker model missing. Run `python download_model.py`."
-
-    if choice == "1D-CNN (PyTorch)":
-        if not (os.path.exists(CNN_MODEL_PATH) and os.path.exists(CNN_CLASSES_PATH)):
-            return None, None, "CNN model weights not found. Run `python src/train_cnn.py` first."
-        from model_cnn import CNNModelWrapper
-        model = CNNModelWrapper(CNN_MODEL_PATH, CNN_CLASSES_PATH)
-        return HAND_LANDMARKER_MODEL_PATH, model, None
+    # Load MobileNetV3-Small architecture
+    if "classifier.3.weight" in state_dict or "mobilenet" in str(path).lower():
+        model = models.mobilenet_v3_small(weights=None)
+        in_features = model.classifier[3].in_features
+        model.classifier[3] = nn.Linear(in_features, len(classes))
     else:
-        if not os.path.exists(CLASSIFIER_PATH):
-            return None, None, "Random Forest model file not found. Run `python src/train_model.py` first."
-        model = joblib.load(CLASSIFIER_PATH)
-        return HAND_LANDMARKER_MODEL_PATH, model, None
+        # Fallback for resnet18 if ever used
+        model = models.resnet18(weights=None)
+        model.fc = nn.Linear(model.fc.in_features, len(classes))
+
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model.to(device)
+
+    STATE.update(
+        model=model,
+        classes=classes,
+        device=device,
+        tf=transforms.Compose(
+            [
+                transforms.Resize((size, size)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean, std),
+            ]
+        ),
+    )
 
 
-landmarker_path, classifier, error_msg = load_model(model_choice)
-
-if error_msg:
-    st.error(error_msg)
-    st.stop()
-
-if "sentence" not in st.session_state:
-    st.session_state.sentence = ""
+@app.get("/")
+def index():
+    return render_template("index.html")
 
 
-class SignProcessor:
-    def __init__(self):
-        self.landmarker = HandLandmarker(landmarker_path, running_mode="VIDEO")
-        self.start_time = time.time()
-        self.recent = deque(maxlen=HOLD_FRAMES_TO_CONFIRM)
-        self.cooldown = 0
+@app.get("/api/health")
+def health():
+    return jsonify(
+        model_loaded=STATE["mode"] == "landmarks" or STATE["model"] is not None,
+        classes=STATE["classes"],
+        device=STATE["device"],
+        mode=STATE["mode"],
+        error=STATE["error"],
+    )
 
-    def recv(self, frame):
-        img = frame.to_ndarray(format="bgr24")
-        h, w = img.shape[:2]
-        timestamp_ms = int((time.time() - self.start_time) * 1000)
-        hand = self.landmarker.process(img, timestamp_ms)
 
-        label, conf = None, 0.0
-        if hand is not None:
-            draw_landmarks(img, hand)
-            features = normalize_landmarks(hand).reshape(1, -1)
-            probs = classifier.predict_proba(features)[0]
-            best_idx = probs.argmax()
-            label = classifier.classes_[best_idx]
-            conf = float(probs[best_idx])
-            self.recent.append(label if conf >= confidence_slider else None)
+@app.post("/api/predict")
+def predict():
+    if STATE["mode"] == "cnn" and STATE["model"] is None:
+        return jsonify(error=STATE["error"] or "Model not loaded"), 503
 
-            # Bounding box
-            xs = [int(lm.x * w) for lm in hand]
-            ys = [int(lm.y * h) for lm in hand]
-            x1, y1 = max(0, min(xs) - 20), max(0, min(ys) - 20)
-            x2, y2 = min(w, max(xs) + 20), min(h, max(ys) + 20)
-            color = (0, 220, 0) if conf >= confidence_slider else (0, 165, 255)
-            cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-            cv2.putText(img, f"{label} ({conf:.0%})", (x1, max(25, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+    frame = cv2.imdecode(np.frombuffer(request.get_data(), np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return jsonify(error="Could not decode image"), 400
+
+    flip = request.args.get("flip") == "1"
+    t0 = time.time()
+
+    with LOCK:
+        if flip:
+            frame = cv2.flip(frame, 1)
+        det = CROPPER.detect(frame)
+        if det is None:
+            return jsonify(hand=False, ms=round((time.time() - t0) * 1000))
+
+        if STATE["mode"] == "landmarks":
+            preds = classify_landmarks(det["landmarks"], det["world_landmarks"])
+            top3 = [{"label": lbl, "confidence": conf} for lbl, conf in preds[:3]]
         else:
-            self.recent.append(None)
+            rgb = cv2.cvtColor(det["crop"], cv2.COLOR_BGR2RGB)
+            cv2.imwrite("debug_crop.jpg", det["crop"])
+            x = STATE["tf"](Image.fromarray(rgb)).unsqueeze(0).to(STATE["device"])
+            with torch.inference_mode():
+                probs = torch.softmax(STATE["model"](x), dim=1)[0].cpu()
 
-        if self.cooldown > 0:
-            self.cooldown -= 1
-        elif (
-            len(self.recent) == HOLD_FRAMES_TO_CONFIRM
-            and self.recent[0] is not None
-            and len(set(self.recent)) == 1
-        ):
-            st.session_state.sentence += self.recent[0]
-            self.recent.clear()
-            self.cooldown = CONFIRM_COOLDOWN_FRAMES
+            top = probs.topk(min(3, len(STATE["classes"])))
+            top3 = [
+                {"label": STATE["classes"][i], "confidence": round(float(v), 4)}
+                for v, i in zip(top.values, top.indices)
+            ]
 
-        return av.VideoFrame.from_ndarray(img, format="bgr24")
+    # Always return coordinates in the *original* (unflipped) camera frame
+    x1, y1, x2, y2 = det["box_norm"]
+    lms = det["landmarks"]
+    if flip:
+        x1, x2 = 1 - x2, 1 - x1
+        lms = [(1 - px, py) for px, py in lms]
 
-
-col_cam, col_output = st.columns([1.6, 1.0])
-
-with col_cam:
-    st.subheader("📹 Live Video Stream")
-    webrtc_streamer(
-        key=f"sign-translator-{model_choice}",
-        mode=WebRtcMode.SENDRECV,
-        video_processor_factory=SignProcessor,
-        media_stream_constraints={"video": True, "audio": False},
-        async_processing=True,
+    return jsonify(
+        hand=True,
+        label=top3[0]["label"],
+        confidence=top3[0]["confidence"],
+        top=top3,
+        box=[x1, y1, x2, y2],
+        landmarks=lms,
+        ms=round((time.time() - t0) * 1000),
     )
 
-with col_output:
-    st.subheader("📝 Translated Sentence")
-    st.text_area(
-        label="Live Output",
-        value=st.session_state.sentence,
-        height=140,
-        disabled=True
-    )
 
-    btn_col1, btn_col2, btn_col3 = st.columns(3)
-    with btn_col1:
-        if st.button("␣ Space", use_container_width=True):
-            st.session_state.sentence += " "
-            st.rerun()
-    with btn_col2:
-        if st.button("⌫ Backspace", use_container_width=True):
-            st.session_state.sentence = st.session_state.sentence[:-1]
-            st.rerun()
-    with btn_col3:
-        if st.button("🗑️ Clear", use_container_width=True):
-            st.session_state.sentence = ""
-            st.rerun()
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="best_asl_mobilenet.pth")
+    ap.add_argument("--mode", choices=["cnn", "landmarks"], default="cnn",
+                    help="cnn: use MobileNet/ResNet with background removal; landmarks: 3D MediaPipe landmark classifier")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=5000)
+    ap.add_argument("--margin", type=float, default=DEFAULT_MARGIN)
+    args = ap.parse_args()
 
-    st.markdown("---")
-    st.subheader("📊 Model Evaluation")
-    matrix_path = CNN_CONFUSION_MATRIX_PATH if "CNN" in model_choice else CONFUSION_MATRIX_PATH
-    if os.path.exists(matrix_path):
-        st.image(matrix_path, caption=f"Confusion Matrix ({model_choice})", use_container_width=True)
+    STATE["mode"] = args.mode
+    CROPPER = HandCropper(margin=args.margin, isolate_bg=(args.mode == "cnn"))
+    if args.mode == "landmarks":
+        STATE["classes"] = list("ABCDEFGHIKLMNOPQRSTUVWXY") + ["space"]
+        print("Landmark mode enabled (100% background-invariant 3D hand geometry)")
     else:
-        st.info("Train the model to view evaluation confusion matrix.")
+        try:
+            load_model(args.model)
+            print(f"Model loaded: {args.model} ({len(STATE['classes'])} classes, {STATE['device']})")
+        except Exception as e:  # keep the UI up and show a helpful message
+            STATE["error"] = f"Could not load model '{args.model}': {e}"
+            print(STATE["error"])
+
+    print(f"Open http://{args.host}:{args.port}")
+    app.run(host=args.host, port=args.port, threaded=True)
