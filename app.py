@@ -1,48 +1,72 @@
-"""Flask backend for the real-time ASL alphabet reader.
+"""Streamlit UI for the ASL sign detection system.
 
-Run:  python app.py --model models/asl_resnet18.pth
-Open: http://localhost:5000
+Required project files:
+- hand_utils.py
+- landmark_classifier.py
+- best_asl_mobilenet.pth (for CNN mode)
+
+Run locally with: streamlit run app.py
 """
-import argparse
-import threading
-import time
+
 from pathlib import Path
 
 import cv2
 import numpy as np
+import streamlit as st
 import torch
 import torch.nn as nn
-from flask import Flask, jsonify, render_template, request
 from PIL import Image
 from torchvision import models, transforms
 
 from hand_utils import DEFAULT_MARGIN, HandCropper
 from landmark_classifier import classify_landmarks
 
-app = Flask(__name__)
 
-STATE = {"model": None, "classes": [], "tf": None, "device": "cpu", "error": None, "mode": "cnn"}
-CROPPER = None
-LOCK = threading.Lock()  # MediaPipe and the model are used one request at a time
+st.set_page_config(
+    page_title="ASL Sign Detection",
+    page_icon="🤟",
+    layout="wide",
+)
+
+MODEL_PATH_DEFAULT = "best_asl_mobilenet.pth"
 
 
-def load_model(path):
-    ckpt = torch.load(path, map_location="cpu")
-    classes = ckpt["classes"]
-    size = ckpt.get("img_size", 224)  # 224x224 for MobileNet
-    mean = ckpt.get("mean", [0.485, 0.456, 0.406])
-    std = ckpt.get("std", [0.229, 0.224, 0.225])
-    
-    # Get state dictionary (handles both key names)
-    state_dict = ckpt.get("model_state_dict", ckpt.get("state_dict"))
+@st.cache_resource
+def load_cnn_model(model_path: str):
+    """Load the user's trained MobileNet/ResNet checkpoint once."""
+    checkpoint_path = Path(model_path)
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"Model file not found: {model_path}. "
+            "Upload/commit best_asl_mobilenet.pth to the repository root."
+        )
 
-    # Load MobileNetV3-Small architecture
-    if "classifier.3.weight" in state_dict or "mobilenet" in str(path).lower():
+    checkpoint = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=False,
+    )
+
+    classes = checkpoint["classes"]
+    image_size = checkpoint.get("img_size", 224)
+    mean = checkpoint.get("mean", [0.485, 0.456, 0.406])
+    std = checkpoint.get("std", [0.229, 0.224, 0.225])
+    state_dict = checkpoint.get(
+        "model_state_dict",
+        checkpoint.get("state_dict"),
+    )
+
+    if state_dict is None:
+        raise ValueError(
+            "The checkpoint does not contain 'model_state_dict' or 'state_dict'."
+        )
+
+    # Match the architecture used by the existing Flask app.
+    if "classifier.3.weight" in state_dict or "mobilenet" in checkpoint_path.name.lower():
         model = models.mobilenet_v3_small(weights=None)
         in_features = model.classifier[3].in_features
         model.classifier[3] = nn.Linear(in_features, len(classes))
     else:
-        # Fallback for resnet18 if ever used
         model = models.resnet18(weights=None)
         model.fc = nn.Linear(model.fc.in_features, len(classes))
 
@@ -52,111 +76,198 @@ def load_model(path):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model.to(device)
 
-    STATE.update(
-        model=model,
-        classes=classes,
-        device=device,
-        tf=transforms.Compose(
-            [
-                transforms.Resize((size, size)),
-                transforms.ToTensor(),
-                transforms.Normalize(mean, std),
-            ]
+    preprocessing = transforms.Compose(
+        [
+            transforms.Resize((image_size, image_size)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean, std),
+        ]
+    )
+
+    return model, classes, preprocessing, device
+
+
+@st.cache_resource
+def load_hand_cropper(margin: float, isolate_background: bool):
+    """Create MediaPipe hand detector once per selected mode."""
+    return HandCropper(
+        margin=margin,
+        isolate_bg=isolate_background,
+    )
+
+
+def predict_from_frame(frame_bgr, mode, model_bundle, cropper):
+    """Detect one hand and return its prediction and crop."""
+    detection = cropper.detect(frame_bgr)
+
+    if detection is None:
+        return None
+
+    if mode == "Landmark rules":
+        predictions = classify_landmarks(
+            detection["landmarks"],
+            detection["world_landmarks"],
+        )
+        top_predictions = [
+            {"label": label, "confidence": confidence}
+            for label, confidence in predictions[:3]
+        ]
+    else:
+        model, classes, preprocessing, device = model_bundle
+        crop_rgb = cv2.cvtColor(detection["crop"], cv2.COLOR_BGR2RGB)
+        crop_image = Image.fromarray(crop_rgb)
+        tensor = preprocessing(crop_image).unsqueeze(0).to(device)
+
+        with torch.inference_mode():
+            probabilities = torch.softmax(model(tensor), dim=1)[0].cpu()
+
+        top = probabilities.topk(min(3, len(classes)))
+        top_predictions = [
+            {
+                "label": classes[int(index)],
+                "confidence": float(probability),
+            }
+            for probability, index in zip(top.values, top.indices)
+        ]
+
+    return {
+        "top": top_predictions,
+        "crop": detection["crop"],
+        "raw_crop": detection["raw_crop"],
+    }
+
+
+# --------------------------- Page interface ---------------------------
+
+st.title("🤟 ASL Sign Detection System")
+st.caption(
+    "Capture a hand sign with your camera and let the model predict the "
+    "corresponding ASL alphabet."
+)
+
+with st.sidebar:
+    st.header("Settings")
+    selected_mode = st.selectbox(
+        "Prediction mode",
+        ["CNN (trained MobileNet)", "Landmark rules"],
+        help=(
+            "CNN mode uses your trained best_asl_mobilenet.pth model. "
+            "Landmark rules mode uses the geometric classifier in "
+            "landmark_classifier.py."
         ),
     )
-
-
-@app.get("/")
-def index():
-    return render_template("index.html")
-
-
-@app.get("/api/health")
-def health():
-    return jsonify(
-        model_loaded=STATE["mode"] == "landmarks" or STATE["model"] is not None,
-        classes=STATE["classes"],
-        device=STATE["device"],
-        mode=STATE["mode"],
-        error=STATE["error"],
+    margin = st.slider(
+        "Hand crop margin",
+        min_value=0.05,
+        max_value=0.50,
+        value=float(DEFAULT_MARGIN),
+        step=0.05,
+    )
+    mirror = st.checkbox(
+        "Mirror captured image",
+        value=False,
+        help="Enable this if you want the captured image flipped like a mirror.",
+    )
+    model_path = st.text_input(
+        "CNN model file",
+        value=MODEL_PATH_DEFAULT,
+        disabled=(selected_mode == "Landmark rules"),
     )
 
+mode = "Landmark rules" if selected_mode == "Landmark rules" else "CNN"
 
-@app.post("/api/predict")
-def predict():
-    if STATE["mode"] == "cnn" and STATE["model"] is None:
-        return jsonify(error=STATE["error"] or "Model not loaded"), 503
+model_bundle = None
+if mode == "CNN":
+    try:
+        model_bundle = load_cnn_model(model_path)
+        st.sidebar.success(
+            f"Model loaded · {len(model_bundle[1])} classes · {model_bundle[3]}"
+        )
+    except Exception as error:
+        st.error(f"Could not load the CNN model: {error}")
+        st.info(
+            "Check that the model file exists in the repository root and that "
+            "its filename matches the value in the sidebar."
+        )
+        st.stop()
+else:
+    st.sidebar.success("Landmark classifier ready")
 
-    frame = cv2.imdecode(np.frombuffer(request.get_data(), np.uint8), cv2.IMREAD_COLOR)
-    if frame is None:
-        return jsonify(error="Could not decode image"), 400
+try:
+    cropper = load_hand_cropper(
+        float(margin),
+        mode == "CNN",
+    )
+except Exception as error:
+    st.error(f"Could not initialize MediaPipe hand detection: {error}")
+    st.info(
+        "Check packages.txt for the Linux libraries and confirm that "
+        "hand_utils.py and the MediaPipe task model are available."
+    )
+    st.stop()
 
-    flip = request.args.get("flip") == "1"
-    t0 = time.time()
+left, right = st.columns([1.15, 0.85], gap="large")
 
-    with LOCK:
-        if flip:
-            frame = cv2.flip(frame, 1)
-        det = CROPPER.detect(frame)
-        if det is None:
-            return jsonify(hand=False, ms=round((time.time() - t0) * 1000))
-
-        if STATE["mode"] == "landmarks":
-            preds = classify_landmarks(det["landmarks"], det["world_landmarks"])
-            top3 = [{"label": lbl, "confidence": conf} for lbl, conf in preds[:3]]
-        else:
-            rgb = cv2.cvtColor(det["crop"], cv2.COLOR_BGR2RGB)
-            cv2.imwrite("debug_crop.jpg", det["crop"])
-            x = STATE["tf"](Image.fromarray(rgb)).unsqueeze(0).to(STATE["device"])
-            with torch.inference_mode():
-                probs = torch.softmax(STATE["model"](x), dim=1)[0].cpu()
-
-            top = probs.topk(min(3, len(STATE["classes"])))
-            top3 = [
-                {"label": STATE["classes"][i], "confidence": round(float(v), 4)}
-                for v, i in zip(top.values, top.indices)
-            ]
-
-    # Always return coordinates in the *original* (unflipped) camera frame
-    x1, y1, x2, y2 = det["box_norm"]
-    lms = det["landmarks"]
-    if flip:
-        x1, x2 = 1 - x2, 1 - x1
-        lms = [(1 - px, py) for px, py in lms]
-
-    return jsonify(
-        hand=True,
-        label=top3[0]["label"],
-        confidence=top3[0]["confidence"],
-        top=top3,
-        box=[x1, y1, x2, y2],
-        landmarks=lms,
-        ms=round((time.time() - t0) * 1000),
+with left:
+    st.subheader("Camera")
+    camera_photo = st.camera_input(
+        "Position your hand clearly in the frame, then take a picture.",
+        key="asl_camera",
     )
 
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="best_asl_mobilenet.pth")
-    ap.add_argument("--mode", choices=["cnn", "landmarks"], default="cnn",
-                    help="cnn: use MobileNet/ResNet with background removal; landmarks: 3D MediaPipe landmark classifier")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=5000)
-    ap.add_argument("--margin", type=float, default=DEFAULT_MARGIN)
-    args = ap.parse_args()
-
-    STATE["mode"] = args.mode
-    CROPPER = HandCropper(margin=args.margin, isolate_bg=(args.mode == "cnn"))
-    if args.mode == "landmarks":
-        STATE["classes"] = list("ABCDEFGHIKLMNOPQRSTUVWXY") + ["space"]
-        print("Landmark mode enabled (100% background-invariant 3D hand geometry)")
+with right:
+    st.subheader("Prediction")
+    if camera_photo is None:
+        st.info("Your prediction will appear here after you capture an image.")
     else:
         try:
-            load_model(args.model)
-            print(f"Model loaded: {args.model} ({len(STATE['classes'])} classes, {STATE['device']})")
-        except Exception as e:  # keep the UI up and show a helpful message
-            STATE["error"] = f"Could not load model '{args.model}': {e}"
-            print(STATE["error"])
+            pil_image = Image.open(camera_photo).convert("RGB")
+            frame_rgb = np.array(pil_image)
+            if mirror:
+                frame_rgb = cv2.flip(frame_rgb, 1)
+            frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
 
-    print(f"Open http://{args.host}:{args.port}")
-    app.run(host=args.host, port=args.port, threaded=True)
+            with st.spinner("Detecting hand and predicting sign..."):
+                result = predict_from_frame(
+                    frame_bgr,
+                    mode,
+                    model_bundle,
+                    cropper,
+                )
+
+            if result is None:
+                st.warning(
+                    "No hand detected. Keep your full hand inside the frame, "
+                    "use good lighting, and try again."
+                )
+            else:
+                best = result["top"][0]
+                st.metric(
+                    "Predicted sign",
+                    str(best["label"]).upper(),
+                    f"{best['confidence'] * 100:.1f}% confidence",
+                )
+
+                st.markdown("**Top predictions**")
+                for item in result["top"]:
+                    st.write(
+                        f"**{str(item['label']).upper()}** — "
+                        f"{item['confidence'] * 100:.1f}%"
+                    )
+                    st.progress(
+                        max(0.0, min(1.0, float(item["confidence"])))
+                    )
+
+                st.markdown("**Detected hand crop**")
+                crop_rgb = cv2.cvtColor(result["crop"], cv2.COLOR_BGR2RGB)
+                st.image(crop_rgb, use_container_width=True)
+
+        except Exception as error:
+            st.error(f"Prediction failed: {error}")
+
+st.divider()
+st.caption(
+    "Note: This version predicts from a captured camera image. "
+    "It does not run continuous live video. Continuous webcam prediction "
+    "requires a separate streaming component."
+)
