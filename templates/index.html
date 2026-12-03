@@ -75,8 +75,16 @@
       <section class="card">
         <h2>Settings</h2>
         <label class="field">
-          <span>Min. confidence <b id="thrVal">80%</b></span>
-          <input type="range" id="thr" min="0.5" max="0.99" step="0.01" value="0.8" />
+          <span>Prediction mode</span>
+          <select id="mode" class="select">
+            <option value="hybrid" selected>Hybrid (Landmarks + CNN + Motion)</option>
+            <option value="landmarks">Landmarks + Motion (Background-invariant)</option>
+            <option value="cnn">CNN (MobileNet only)</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Min. confidence <b id="thrVal">60%</b></span>
+          <input type="range" id="thr" min="0.4" max="0.95" step="0.01" value="0.6" />
         </label>
         <label class="field">
           <span>Hold time <b id="holdVal">0.7 s</b></span>
@@ -89,7 +97,7 @@
     </aside>
   </main>
 
-  <footer>Tip: to type a double letter (e.g. “LL”), lower your hand briefly between the two signs.</footer>
+  <footer>Tip: trace <b>J</b> (pinky) or <b>Z</b> (index) in the air; for double letters (e.g. “LL”), lower your hand briefly between signs.</footer>
   <script src="/static/app.js"></script>
 </body>
 </html>

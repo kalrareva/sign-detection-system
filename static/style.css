@@ -147,6 +147,11 @@ textarea:focus { border-color: var(--accent); }
 .field span { display: flex; justify-content: space-between; margin-bottom: 6px; }
 .field b { color: var(--text); }
 input[type="range"] { width: 100%; accent-color: var(--accent); }
+.select {
+  width: 100%; padding: 8px 10px; border-radius: 10px; font-size: 13px;
+  color: var(--text); background: var(--panel-2); border: 1px solid var(--line); outline: none;
+}
+.select:focus { border-color: var(--accent); }
 .check { display: block; font-size: 13px; margin: 8px 0; color: var(--text); }
 .check small { color: var(--muted); }
 input[type="checkbox"] { accent-color: var(--accent); margin-right: 6px; }

@@ -10,7 +10,7 @@
     spaceBtn: $("spaceBtn"), backBtn: $("backBtn"), clearBtn: $("clearBtn"),
     copyBtn: $("copyBtn"), speakBtn: $("speakBtn"),
     thr: $("thr"), thrVal: $("thrVal"), hold: $("hold"), holdVal: $("holdVal"),
-    showLm: $("showLm"), beep: $("beep"), flip: $("flip"),
+    mode: $("mode"), showLm: $("showLm"), beep: $("beep"), flip: $("flip"),
   };
 
   const RING_LEN = 339.29;
@@ -107,6 +107,17 @@
     if (!d.hand) { showIdle(); resetHold(); markGap(now); return; }
 
     showPrediction(d, thr);
+
+    if (d.motion) {
+      commit(d.label);
+      S.lockedLabel = d.label;
+      S.gapStart = null;
+      resetHold();
+      setProgress(1);
+      el.holdHint.textContent = `Motion sign '${d.label}' added!`;
+      return;
+    }
+
     const confident = d.confidence >= thr && d.label !== "nothing";
     if (!confident) {
       resetHold(); markGap(now);
@@ -151,6 +162,16 @@
         octx.beginPath(); octx.arc(x * W, y * H, 3, 0, Math.PI * 2); octx.fill();
       }
     }
+
+    if (d.trail && d.trail.length >= 2) {
+      octx.strokeStyle = "#ffd166"; octx.lineWidth = 4; octx.lineCap = "round"; octx.lineJoin = "round";
+      octx.beginPath();
+      octx.moveTo(d.trail[0][0] * W, d.trail[0][1] * H);
+      for (let i = 1; i < d.trail.length; i++) {
+        octx.lineTo(d.trail[i][0] * W, d.trail[i][1] * H);
+      }
+      octx.stroke();
+    }
   }
 
   /* ---------- camera + loop ---------- */
@@ -163,7 +184,8 @@
     const blob = await new Promise((res) => capCanvas.toBlob(res, "image/jpeg", 0.8));
 
     const t0 = performance.now();
-    const r = await fetch(`/api/predict?flip=${el.flip.checked ? 1 : 0}`, {
+    const mode = el.mode ? el.mode.value : "hybrid";
+    const r = await fetch(`/api/predict?flip=${el.flip.checked ? 1 : 0}&mode=${encodeURIComponent(mode)}`, {
       method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob,
     });
     if (!r.ok) {

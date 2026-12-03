@@ -1,19 +1,20 @@
 # SignScribe – Continuous Real-Time ASL Alphabet Reader
 
-Continuous live webcam ASL alphabet reader powered by **Streamlit**, **streamlit-webrtc**, **MediaPipe HandLandmarker** (3D landmarks + motion tracking for `J` and `Z`), and **MobileNetV3-Small** (`best_asl_mobilenet.pth`).
+Continuous real-time webcam ASL alphabet reader with the **SignScribe** web UI (`http://127.0.0.1:5000`), powered by **Flask**, **MediaPipe HandLandmarker** (3D landmarks + motion tracking for `J` and `Z`), and **MobileNetV3-Small** (`best_asl_mobilenet.pth`).
 
 ```
 sign-detection-system/
-├── app.py                   Streamlit + WebRTC continuous live webcam app
-├── hand_utils.py            MediaPipe HandCropper (IMAGE & VIDEO modes) + square cropping
+├── app.py                   Flask backend (/api/predict with Hybrid, Landmarks+Motion, CNN modes)
+├── hand_utils.py            MediaPipe HandCropper (VIDEO & IMAGE modes) + square cropping
 ├── landmark_classifier.py   3D hand landmark classifier + MotionSignDetector (J & Z)
 ├── best_asl_mobilenet.pth   Trained MobileNetV3-Small checkpoint (29 ASL classes)
+├── templates/index.html     SignScribe web UI
+├── static/app.js, style.css Webcam streaming, progress ring, skeleton & motion trail overlay
 ├── collect_data.py          Record custom webcam training images
 ├── finetune.py              Fine-tune the CNN on custom webcam data
 ├── test_image.py            CLI helper to test a single image
 ├── SLS.ipynb                Colab training notebook
 ├── models/                  MediaPipe hand_landmarker.task
-├── packages.txt             System libraries for Streamlit Cloud
 └── requirements.txt         Python dependencies
 ```
 
@@ -29,23 +30,15 @@ pip install -r requirements.txt
 ## 2. Run the Continuous Live App
 
 ```bash
-streamlit run app.py
+python app.py
 ```
 
-Run locally:
-
-```bash
-streamlit run app.py
-```
-
-In the **Continuous Live Webcam** tab:
-- **Continuous Live Stream (Cloud-Safe)** *(default)*: Uses `streamlit-camera-input-live` over HTTPS/WebSocket so continuous live detection works on Streamlit Cloud and behind firewalls without WebRTC STUN/TURN timeouts.
-- **WebRTC Live Video (STUN + TURN)**: Uses `streamlit-webrtc` with Google STUN + OpenRelay TURN (and optional `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` in Streamlit Secrets).
-- **Hybrid (Landmarks + CNN + Motion)** (default): Combines background-invariant 3D MediaPipe geometry with `best_asl_mobilenet.pth` and real-time motion tracking.
-- **Landmark + Motion (No CNN)**: 100% lighting- and background-invariant 3D geometry.
-- **CNN (MobileNet)**: Uses `best_asl_mobilenet.pth` directly with square-padded hand crops.
+Open **http://127.0.0.1:5000**, click **Start camera**, allow camera access, and sign continuously:
+- **Hybrid (Landmarks + CNN + Motion)** *(default)*: Combines background-invariant 3D MediaPipe geometry with `best_asl_mobilenet.pth` and real-time motion tracking.
+- **Landmarks + Motion (Background-invariant)**: Pure 3D hand geometry + `J`/`Z` motion tracking.
+- **CNN (MobileNet only)**: Uses `best_asl_mobilenet.pth` with square-padded hand crops.
 - **Dynamic letters `J` & `Z`**: Trace a **J** in the air with your pinky (from `I`-pose) or a **Z** with your index finger (from `D`-pose).
-- **Hold-to-type**: Hold a steady sign until the progress bar completes to append the letter to the text box, then use **Space**, **Delete**, **Clear**, or **Speak**.
+- **Hold-to-type**: Hold a steady sign until the circular ring fills to type it into the Text box, then use **Space**, **Delete**, **Clear**, **Copy**, or **Speak**.
 
 ## 3. Fine-tuning (Optional)
 
@@ -54,4 +47,5 @@ If you want to adapt the MobileNet CNN further to your specific webcam and light
 ```bash
 python collect_data.py
 python finetune.py --base-model best_asl_mobilenet.pth --custom-dir data/custom --out models/asl_mobilenet_ft.pth
+python app.py --model models/asl_mobilenet_ft.pth
 ```

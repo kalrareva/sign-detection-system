@@ -4,7 +4,7 @@ Example:
   python finetune.py --base-model best_asl_mobilenet.pth --custom-dir data/custom \
       --kaggle-dir /path/to/asl_alphabet_train/asl_alphabet_train --out models/asl_mobilenet_ft.pth
 
-Then run the app with:  streamlit run app.py
+Then run the app with:  python app.py --model models/asl_mobilenet_ft.pth
 Better still: record a second session in a different place and pass it as --val-dir,
 so the validation score reflects how it behaves on genuinely new conditions.
 """
